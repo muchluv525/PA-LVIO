@@ -24,7 +24,6 @@
 #include "lidar/lidar.h"
 
 #include <livox_ros_driver/CustomMsg.h>
-#include <livox_ros_driver/CustomPoint.h>
 #include <sensor_msgs/PointCloud2.h>
 
 using std::vector;
@@ -51,9 +50,6 @@ public:
 
     size_t hesaiPointCloudConvertion(const sensor_msgs::PointCloud2ConstPtr &msg, PointCloudCustomPtr &pointcloud,
                                         double &start, double &end);
-private:
-    static PointTypeCustom livoxPointConvertion(const livox_ros_driver::CustomPoint &point, uint64_t timebase);
-
 private:
     double nearest_distance_{1.0};
     double nearest_square_distance_{1.0}, farthest_square_distance_{10000};

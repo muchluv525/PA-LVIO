@@ -22,6 +22,7 @@
 
 #include "common/logging.h"
 #include "common/misc.h"
+#include "common/output_frame.h"
 #include "common/timecost.h"
 #include "lidar/pointcloud.h"
 
@@ -32,8 +33,12 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <chrono>
+#include <cstdlib>
+
 LVIO::LVIO(const string &configfile, const string &outputpath, visual::VisualDrawer::Ptr visual_drawer,
-           lidar::LidarViewer::Ptr lidar_viewer) {
+           lidar::LidarViewer::Ptr lidar_viewer, TrajectoryFrame trajectory_frame)
+    : trajectory_frame_(trajectory_frame) {
     // 初始状态
     lviostate_ = LVIO_ERROR;
 
@@ -211,6 +216,7 @@ bool LVIO::addNewPointCloud(PointCloudCustomPtr pointcloud) {
 
 bool LVIO::canAddData() {
     // Buffer容量为空则可以继续加入数据, 注意考虑IMU数据需要超前, 注意点云数据的累积处理
+    std::scoped_lock lock(visual_frame_buffer_mutex_, lidar_frame_buffer_mutex_);
     return (visual_frame_buffer_.size() < reserved_buffer_counts_) &&
            (lidar_frame_buffer_.size() < reserved_buffer_counts_);
 }
@@ -255,6 +261,10 @@ void LVIO::setFinished() {
 }
 
 void LVIO::runFusion() {
+    using RateClock = std::chrono::steady_clock;
+    const bool report_visual_rate = std::getenv("PA_LVIO_REPORT_VISUAL_FPS") != nullptr;
+    RateClock::time_point rate_window_start{};
+    std::size_t completed_visual_frames = 0;
     VisualFrame::Ptr visual_frame = nullptr;
     LidarFrame::Ptr lidar_frame   = nullptr;
     bool is_need_optimization     = false;
@@ -269,6 +279,7 @@ void LVIO::runFusion() {
 
     LOGI << "Fusion thread is started";
     while (!is_finished_) {
+        int visual_result = -1;
         if ((lviostate_ == LVIO_INITIALIZING)) {
             // 初始化需要IMU数据有效
             while (!is_finished_ && imu_buffer_.empty()) {
@@ -352,7 +363,8 @@ void LVIO::runFusion() {
                 // 视觉模式
 
                 // 视觉跟踪处理
-                if (lvioVisualTrackingProcessing(visual_frame) == 1) {
+                visual_result = lvioVisualTrackingProcessing(visual_frame);
+                if (visual_result == 1) {
 
                     // 在改变状态节点前等待处理完成
                     if (is_fusing_) {
@@ -442,7 +454,8 @@ void LVIO::runFusion() {
                             auto frame = lidar_map_->keyframes().back();
                             lvioLidarVisualization(frame, map_pointcloud);
 
-                            if (is_use_visual_ && !map_pointcloud->empty()) {
+                            if (is_use_visual_ && !map_pointcloud->empty() &&
+                                (is_save_pointcloud_ || lidar_viewer_->wantsRGBMap())) {
                                 // if (last_last_map_pointcloud->empty()) {
                                 //     *last_last_map_pointcloud = *last_map_pointcloud;
                                 //     *last_map_pointcloud      = *map_pointcloud;
@@ -514,6 +527,22 @@ void LVIO::runFusion() {
             is_fusing_ = false;
         }
 
+        if (report_visual_rate && visual_result >= 0) {
+            const auto now = RateClock::now();
+            if (rate_window_start == RateClock::time_point{}) {
+                rate_window_start = now;
+            } else {
+                ++completed_visual_frames;
+                const double seconds = std::chrono::duration<double>(now - rate_window_start).count();
+                if (seconds >= 5.0) {
+                    LOGI << "Visual processing: completed " << completed_visual_frames << " frames in "
+                         << seconds << " s (" << completed_visual_frames / seconds << " FPS)";
+                    rate_window_start = now;
+                    completed_visual_frames = 0;
+                }
+            }
+        }
+
     } // while
 
     if (is_use_lidar_ && is_save_pointcloud_) {
@@ -558,20 +587,29 @@ bool LVIO::lvioOptimizationProcessing() {
 }
 
 void LVIO::lvioRGBPointcloudVisualization(const VisualFrame::Ptr frame, const PointCloudPtr pointcloud) {
+    if (!frame || frame->rawImage().empty()) {
+        return;
+    }
     TimeCost timecost;
 
     const auto &image = frame->rawImage();
     const auto &pose  = frame->pose();
 
-    // 将彩色图像在HSV颜色空间对亮度进行直方图均衡化
-    cv::Mat hsv_image;
-    cv::cvtColor(image, hsv_image, cv::COLOR_RGB2HSV);
-    vector<cv::Mat> hsv_channels;
-    cv::split(hsv_image, hsv_channels);
-    cv::equalizeHist(hsv_channels[2], hsv_channels[2]);
-    cv::merge(hsv_channels, hsv_image);
-    static cv::Mat equalized_image;
-    cv::cvtColor(hsv_image, equalized_image, cv::COLOR_HSV2RGB);
+    cv::Mat equalized_image;
+    if (image.channels() == 1) {
+        cv::Mat equalized_gray;
+        cv::equalizeHist(image, equalized_gray);
+        cv::cvtColor(equalized_gray, equalized_image, cv::COLOR_GRAY2RGB);
+    } else {
+        // 将彩色图像在HSV颜色空间对亮度进行直方图均衡化
+        cv::Mat hsv_image;
+        cv::cvtColor(image, hsv_image, cv::COLOR_RGB2HSV);
+        vector<cv::Mat> hsv_channels;
+        cv::split(hsv_image, hsv_channels);
+        cv::equalizeHist(hsv_channels[2], hsv_channels[2]);
+        cv::merge(hsv_channels, hsv_image);
+        cv::cvtColor(hsv_image, equalized_image, cv::COLOR_HSV2RGB);
+    }
 
     size_t points_size = pointcloud->size();
     tbb::concurrent_vector<Vector3d> cam_points(points_size);
@@ -623,7 +661,7 @@ void LVIO::lvioRGBPointcloudVisualization(const VisualFrame::Ptr frame, const Po
     }
 
     // 可视化
-    if (is_use_visualization_) {
+    if (is_use_visualization_ && lidar_viewer_->wantsRGBMap()) {
         lidar_viewer_->updateRGBMapPointCloud(valid_rgb_pointcloud);
     }
 
@@ -1642,14 +1680,17 @@ void LVIO::writeStateResult(const IntegrationState &state) {
         // trajectory
         result.clear();
 
+        const bool flu = trajectory_frame_ == TrajectoryFrame::FLU;
+        const auto position = flu ? output_frame::frdToFluPosition(state.p) : state.p;
+        const auto orientation = flu ? output_frame::frdToFluOrientation(state.q) : state.q;
         result.push_back(time);
-        result.push_back(state.p[0]);
-        result.push_back(state.p[1]);
-        result.push_back(state.p[2]);
-        result.push_back(state.q.x());
-        result.push_back(state.q.y());
-        result.push_back(state.q.z());
-        result.push_back(state.q.w());
+        result.push_back(position.x());
+        result.push_back(position.y());
+        result.push_back(position.z());
+        result.push_back(orientation.x());
+        result.push_back(orientation.y());
+        result.push_back(orientation.z());
+        result.push_back(orientation.w());
         traj_filesaver_->dump(result);
         traj_filesaver_->flush();
     }

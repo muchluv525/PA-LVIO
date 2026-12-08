@@ -24,10 +24,24 @@
 #include "common/rotation.h"
 #include "common/timecost.h"
 
+#include <cmath>
 #include <tbb/tbb.h>
 #include <yaml-cpp/yaml.h>
 
 namespace visual {
+namespace {
+
+cv::Point2f predictUndistortedPixel(const Camera &camera, const cv::Point2f &pixel, const Vector2d &velocity,
+                                   double dt) {
+    // 速度的单位是归一化坐标每秒，预测后再投影回去畸变像素。
+    Vector3d ray = camera.pixel2cam(pixel);
+    ray.x() += velocity.x() * dt;
+    ray.y() += velocity.y() * dt;
+    const auto predicted = camera.cam2pixel(ray);
+    return std::isfinite(predicted.x) && std::isfinite(predicted.y) ? predicted : pixel;
+}
+
+} // namespace
 
 Tracking::Tracking(Camera::Ptr camera, VisualMap::Ptr map, VisualDrawer::Ptr drawer, const string &configfile,
                    const string &outputpath)
@@ -47,7 +61,8 @@ Tracking::Tracking(Camera::Ptr camera, VisualMap::Ptr map, VisualDrawer::Ptr dra
     track_aiding_source_ = config["visual"]["track_aiding_source"].as<int>();
     resolution           = config["visual"]["resolution"].as<vector<double>>();
 
-    is_use_visualization_   = config["is_use_visualization"].as<bool>();
+    is_use_visualization_   = config["is_use_visualization"].as<bool>() &&
+                              visual_drawer_ && visual_drawer_->wantsTrackingImage();
     reprojection_error_std_ = config["optimizer"]["optimize_reprojection_std"].as<double>();
 
     // 直方图均衡化
@@ -663,10 +678,9 @@ bool Tracking::trackMappoint() {
             mappoint_type.push_back(mappoint->mapPointType());
 
             if (track_aiding_source_ == AIDING_VEL) {
-                auto feat         = feature.second;
-                auto velocity     = feat->velocityInPixel();
-                cv::Point2f pixel = feat->keyPoint() + cv::Point2f(velocity.x(), velocity.y()) * dt;
-                pts2d_matched.emplace_back(pixel);
+                const auto &feat = feature.second;
+                const Vector2d velocity = feat->velocityInPixel().head<2>();
+                pts2d_matched.emplace_back(predictUndistortedPixel(*camera_, feat->keyPoint(), velocity, dt));
             } else {
                 // INS预测的特征点
                 auto pixel = camera_->world2pixel(mappoint->pos(), frame_cur_->pose());
@@ -783,8 +797,7 @@ bool Tracking::trackReferenceFrame() {
     for (size_t k = 0; k < pts2d_new_undis.size(); k++) {
         auto pixel = pts2d_new_undis[k];
         if (track_aiding_source_ == AIDING_VEL) {
-            pixel = pixel + cv::Point2f(velocity_ref_[k].x(), velocity_ref_[k].y()) * dt;
-            pts2d_cur_.emplace_back(pixel);
+            pts2d_cur_.emplace_back(predictUndistortedPixel(*camera_, pixel, velocity_ref_[k], dt));
         } else {
             Vector3d pc_pre = camera_->pixel2cam(pixel);
             Vector3d pc_cur = r_cur_pre * pc_pre;
@@ -917,9 +930,9 @@ void Tracking::featuresDetection(bool ismask) {
     // 设置感兴趣区域, 没有特征的区域
     Mat mask = Mat(camera_->size(), CV_8UC1, 255);
     if (ismask) {
-        // 已经跟踪上的点
+        // 掩膜对应带畸变的检测图像。
         for (auto &pt : frame_cur_->features()) {
-            cv::circle(mask, pt.second->keyPoint(), track_min_pixel_distance_, 0, cv::FILLED);
+            cv::circle(mask, pt.second->distortedKeyPoint(), track_min_pixel_distance_, 0, cv::FILLED);
         }
 
         // 还在跟踪的点
@@ -1114,14 +1127,19 @@ Eigen::Matrix4d Tracking::pose2Tcw(const Pose &pose) {
 
 double Tracking::keyPointParallax(const cv::Point2f &pp0, const cv::Point2f &pp1, const Pose &pose0,
                                   const Pose &pose1) {
-    Vector3d pc0 = camera_->pixel2cam(pp0);
-    Vector3d pc1 = camera_->pixel2cam(pp1);
+    const Vector3d pc0 = camera_->pixel2cam(pp0);
+    const Vector3d pc01 = pose1.R.transpose() * pose0.R * pc0;
+    constexpr double min_depth = 1e-8;
+    if (!pc01.allFinite() || pc01.z() <= min_depth) {
+        return 0.0;
+    }
 
-    // 补偿掉旋转
-    Vector3d pc01 = pose1.R.transpose() * pose0.R * pc0;
-
-    // 像素大小
-    return (pc01.head<2>() - pc1.head<2>()).norm() * camera_->focalLength();
+    // 旋转后 Z 通常不为 1，需要重新投影才能比较像素视差。
+    const auto pp01 = camera_->cam2pixel(pc01);
+    if (!std::isfinite(pp01.x) || !std::isfinite(pp01.y) || !std::isfinite(pp1.x) || !std::isfinite(pp1.y)) {
+        return 0.0;
+    }
+    return std::hypot(static_cast<double>(pp01.x) - pp1.x, static_cast<double>(pp01.y) - pp1.y);
 }
 
 int Tracking::parallaxFromReferenceMapPoints(double &parallax) {

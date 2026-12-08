@@ -45,8 +45,16 @@
 #include "preintegration/preintegration.h"
 #include "preintegration/preintegration_factor.h"
 
+#include <algorithm>
+#include <thread>
 #include <tbb/tbb.h>
 #include <yaml-cpp/yaml.h>
+
+namespace {
+int solverThreads() {
+    return static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+}
+} // namespace
 
 Optimizer::Optimizer(const string &configfile, const std::shared_ptr<const IntegrationParameters> parameters,
                      visual::VisualMap::Ptr visual_map, visual::Camera::Ptr camera, lidar::LidarMap::Ptr lidar_map)
@@ -145,7 +153,7 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
     options.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT;
     options.linear_solver_type         = ceres::SPARSE_NORMAL_CHOLESKY;
     options.max_num_iterations         = first_num_iterations;
-    options.num_threads                = 8;
+    options.num_threads                = solverThreads();
 
     // 状态参数
     addStateParameters(problem, statedatalist);
@@ -300,7 +308,7 @@ void Optimizer::lidarFrameToMapOptimization(lidar::LidarFrame::Ptr frame) {
     options.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT;
     options.linear_solver_type         = ceres::SPARSE_NORMAL_CHOLESKY;
     options.max_num_iterations         = 5;
-    options.num_threads                = 8;
+    options.num_threads                = solverThreads();
 
     LidarResiduals residual_block;
     ceres::LossFunction *loss_function = new ceres::HuberLoss(1.0);
@@ -349,7 +357,7 @@ void Optimizer::lidarFrameToMapOptimization(lidar::LidarFrame::Ptr frame) {
     ceres::Covariance::Options cov_options;
     cov_options.apply_loss_function = true;
     cov_options.algorithm_type      = ceres::SPARSE_QR;
-    cov_options.num_threads         = 8;
+    cov_options.num_threads         = solverThreads();
 
     ceres::Covariance covariance(cov_options);
 
@@ -377,7 +385,7 @@ void Optimizer::getLatestStateStd(ceres::Problem &problem, const StateData &stat
     ceres::Covariance::Options options;
     options.apply_loss_function = true;
     options.algorithm_type      = ceres::SPARSE_QR;
-    options.num_threads         = 8;
+    options.num_threads         = solverThreads();
 
     ceres::Covariance covariance(options);
 
@@ -1268,7 +1276,7 @@ void Optimizer::depthOnlyOptimization(const deque<double> &timelist, deque<State
     options.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT;
     options.linear_solver_type         = ceres::SPARSE_NORMAL_CHOLESKY;
     options.max_num_iterations         = 2;
-    options.num_threads                = 8;
+    options.num_threads                = solverThreads();
 
     // 参数信息
 
@@ -1561,6 +1569,10 @@ LidarResiduals Optimizer::addLidarFactors(ceres::Problem &problem, bool isuseker
                 tds.push_back(frame->timeDelay());
                 int index = frames_index[i];
                 parameter_block.push_back(statedatalist[index].pose);
+            }
+            // 匹配的参考特征可能都已被剔除，此时无法构造平面约束。
+            if (!first_feature) {
+                continue;
             }
             // 当前帧
             points_lidar.push_back(cur_points_lidar[k].getVector3fMap().cast<double>());

@@ -1,0 +1,63 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 1
+      Plane Cell Count: 20
+      Reference Frame: <Fixed Frame>
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: Trajectory
+      Enabled: true
+      Color: 50; 230; 80
+      Buffer Length: 1
+      Topic:
+        Value: /pa_lvio/path
+        Reliability Policy: Reliable
+      Value: true
+    - Class: rviz_default_plugins/Pose
+      Name: Current IMU pose
+      Enabled: true
+      Shape: Axes
+      Axes Length: 0.6
+      Axes Radius: 0.025
+      Topic:
+        Value: /pa_lvio/pose
+        Reliability Policy: Reliable
+      Value: true
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Current point cloud
+      Enabled: true
+      Style: Points
+      Size (Pixels): 2
+      Color Transformer: Intensity
+      Channel Name: intensity
+      Decay Time: 0
+      Topic:
+        Value: /pa_lvio/cloud
+        Depth: 1
+        Reliability Policy: Best Effort
+      Value: true
+  Global Options:
+    Background Color: 20; 22; 26
+    Fixed Frame: pa_lvio_world
+    Frame Rate: 15
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 15
+      Pitch: 0.75
+      Yaw: 0.75
+      Target Frame: <Fixed Frame>
+Window Geometry:
+  Width: 1050
+  Height: 690

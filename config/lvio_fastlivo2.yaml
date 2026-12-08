@@ -1,0 +1,67 @@
+outputpath: live-runs
+is_make_outputdir: true
+is_use_visualization: true
+
+ros:
+  imu_topic: /livox/imu
+  image_topic: /camera/image1/compressed
+  lidar_topic: /livox/lidar
+  use_compressed_image: true
+  resize_image_to_half: false
+  livox_imu_flu_accel_in_g: true
+  is_read_bag: false
+
+imu:
+  imudatarate: 200.0
+  is_use_zupt: true
+  arw: 3.461811
+  vrw: 1.4094
+  gbstd: 13.844494
+  abstd: 20.13
+  corrtime: 1.0
+  gb_prior_std: 1500
+  ab_prior_std: 10000
+
+optimizer:
+  optimize_reprojection_std: 1.5
+  optimize_point_to_plane_std: 0.1
+  optimize_window_size: 10
+  optimize_calculate_covariance: false
+  optimize_estimate_cam_extrinsic: false
+  optimize_estimate_cam_td: false
+  optimize_cam_extrinsic_accurate: true
+  optimize_estimate_lidar_extrinsic: false
+  optimize_estimate_lidar_td: false
+  optimize_lidar_extrinsic_accurate: true
+
+visual:
+  is_use_visual: true
+  is_use_lidar_depth: true
+  track_max_features: 200
+  track_aiding_source: 2
+  # Native resolution intrinsics from FAST-LIVO2 camera_pinhole.yaml.
+  intrinsic: [701.20437, 701.27311, 670.30911, 499.62636]
+  distortion: [0.013474, -0.0068148, 0.0005662, 0.00073506, 0.0]
+  resolution: [1280, 1024]
+  # Camera to IMU in FRD, derived from mid360.yaml. Quaternion order is x, y, z, w.
+  q_b_c: [0.560367200, 0.568201980, 0.427515680, 0.424694550]
+  t_b_c: [0.15487506, 0.02380542, 0.13971220]
+  td_b_c: 0.0
+
+lidar:
+  is_use_lidar: true
+  is_use_frame_to_map: true
+  lidar_type: 1
+  scan_line: 4
+  point_filter_num: 10
+  nearest_distance: 1.0
+  farthest_distance: 250.0
+  frame_rate: 10
+  downsample_size: 0.5
+  plane_estimation_threshold: 0.1
+  is_save_pointcloud: false
+  is_save_frame_pointcloud: false
+  # LiDAR to IMU in FRD, from the installed FAST-LIVO2 mid360.yaml.
+  q_b_l: [1.0, 0.0, 0.0, 0.0]
+  t_b_l: [-0.011, 0.02329, 0.04412]
+  td_b_l: 0.0

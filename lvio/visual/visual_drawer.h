@@ -44,6 +44,7 @@ public:
     virtual void updateMap(const Pose &pose)                      = 0;
 
     // 跟踪图像
+    virtual bool wantsTrackingImage() const { return true; }
     virtual void updateFrame(VisualFrame::Ptr frame)                                        = 0;
     virtual void updateTrackedMapPoints(vector<cv::Point2f> map, vector<cv::Point2f> matched,
                                         vector<MapPointType> mappoint_type) = 0;

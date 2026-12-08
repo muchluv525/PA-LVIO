@@ -1,1 +1,8 @@
 *.pyc
+/build/
+/live-runs/
+/offline-runs/
+*.bag
+*.bag.active
+*.db3
+*.mcap

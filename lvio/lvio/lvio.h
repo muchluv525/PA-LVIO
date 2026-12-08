@@ -62,9 +62,11 @@ public:
     typedef std::shared_ptr<LVIO> Ptr;
     typedef std::unique_lock<std::mutex> Lock;
 
+    enum class TrajectoryFrame { FRD, FLU };
+
     LVIO() = delete;
     explicit LVIO(const string &configfile, const string &outputpath, visual::VisualDrawer::Ptr visual_drawer,
-                  lidar::LidarViewer::Ptr lidar_viewer);
+                  lidar::LidarViewer::Ptr lidar_viewer, TrajectoryFrame trajectory_frame = TrajectoryFrame::FRD);
 
     bool addNewImu(const IMU &imu);
     bool addNewVisualFrame(const VisualFrame::Ptr &frame);
@@ -220,6 +222,7 @@ private:
     FileSaver::Ptr cam_ext_filesaver_;
     FileSaver::Ptr lidar_ext_filesaver_;
     FileSaver::Ptr traj_filesaver_;
+    const TrajectoryFrame trajectory_frame_;
 
     bool is_save_pointcloud_{false};
     string rgb_pcd_file_;

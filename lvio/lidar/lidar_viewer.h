@@ -43,6 +43,7 @@ public:
     virtual void updatePlanePointCloud(PointCloudPtr pointcloud)   = 0;
     virtual void updateCurrentPose(const Pose &pose)               = 0;
 
+    virtual bool wantsRGBMap() const { return true; }
     virtual void updateRGBMapPointCloud(RGBPointCloudPtr pointcloud) = 0;
 
     protected:
