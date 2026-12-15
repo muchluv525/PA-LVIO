@@ -11,6 +11,9 @@ file(GLOB_RECURSE LVIO_SOURCE
     stationary/condensed_edges.cc
     stationary/diagnostics.cc
     diagnostics/runtime_diagnostics.cc
+    diagnostics/backend_codec.cc
+    diagnostics/backend_snapshot.cc
+    diagnostics/backend_review.cc
     initial/alignment.cc
     initial/lidar_motion.cc
     initial/lidar_scale.cc
@@ -61,6 +64,9 @@ target_link_libraries(${PROJECT_NAME} ${YAML_CPP_LIBRARIES})
 # Ceres
 find_package(Ceres REQUIRED)
 target_link_libraries(${PROJECT_NAME} ${CERES_LIBRARIES})
+
+add_executable(pa_lvio_backend_ablation diagnostics/backend_ablation.cc)
+target_link_libraries(pa_lvio_backend_ablation lvio ${CERES_LIBRARIES} ${YAML_CPP_LIBRARIES})
 
 # PCL
 find_package(PCL REQUIRED)

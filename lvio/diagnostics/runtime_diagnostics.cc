@@ -1,4 +1,5 @@
 #include "diagnostics/runtime_diagnostics.h"
+#include "diagnostics/backend_review.h"
 
 #include "preintegration/preintegration_factor.h"
 
@@ -193,6 +194,10 @@ Logger::Logger(const YAML::Node &config, const std::string &output)
     }
     const auto dir = std::filesystem::path(output) / "runtime-diagnostics";
     std::filesystem::create_directories(dir);
+    if (config["backend_review"].as<bool>(false)) {
+        if (focus_.empty()) throw std::invalid_argument("backend_review requires focus_sensor_windows");
+        backend_ = std::make_shared<backend_diag::Review>(dir);
+    }
     open(initialization_, dir, "initialization.csv", "mode,accepted,stage,imu_samples,landmarks");
     open(attempts_, dir, "initialization_attempts.csv", "window_start_s,window_end_s,frames,features,flow_links,imu_samples,landmarks,excitation,rank,condition,baseline_m,imu_rms,visual_rms_px,stage,ready,reason,wall_ms,cpu_ms");
     open(visual_, dir, "visual.csv", "source_id,status,keyframe_state,new_keyframe,features,lidar_depth_features,reference_tracks,new_features,tracking_ms");
@@ -260,6 +265,7 @@ void Logger::beginOptimization(const IntegrationStateData &latest) {
     ++context_.optimization;
     context_.time = latest.time;
     before_ = previous_stage_ = latest;
+    if (backend_) backend_->begin(context_.frame, context_.optimization, latest.time, inFocus(latest.time));
     detailed_ = context_.optimization == 1 || context_.optimization % optimization_every_ == 0 || inFocus(latest.time);
 }
 
@@ -308,6 +314,7 @@ void Logger::stage(std::string_view name, const ceres::Problem &problem,
     writeVector(optimization_, delta);
     optimization_ << ',' << dp << ',' << dq << ',' << dv << ',' << (p - pprev).norm() << ',' << angle(q, qprev)
                   << ',' << (v - vprev).norm() << ',' << milliseconds(start) << '\n';
+    if (backend_ && backend_->active()) backend_->stage(name, problem, states);
     previous_stage_ = latest;
 }
 

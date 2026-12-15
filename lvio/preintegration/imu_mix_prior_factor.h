@@ -22,7 +22,10 @@
 
 #include <ceres/ceres.h>
 
+namespace backend_diag { struct Codec; }
+
 class ImuMixPriorFactor : public ceres::CostFunction {
+    friend struct ::backend_diag::Codec;
 
 public:
     ImuMixPriorFactor(const double *mix, const double *mix_std) {

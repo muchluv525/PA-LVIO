@@ -23,7 +23,10 @@
 
 #include <ceres/ceres.h>
 
+namespace backend_diag { struct Codec; }
+
 class TimeDelayFactor : public ceres::SizedCostFunction<1, 1, 1> {
+    friend struct ::backend_diag::Codec;
 
 public:
     TimeDelayFactor(double interval) {

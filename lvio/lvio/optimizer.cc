@@ -19,6 +19,7 @@
  */
 
 #include "diagnostics/runtime_diagnostics.h"
+#include "diagnostics/backend_review.h"
 #include "lvio/optimizer.h"
 #include "stationary/position_hold_factor.h"
 #include "stationary/stationary_attitude_factors.h"
@@ -276,6 +277,10 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
     options.max_num_iterations         = first_num_iterations;
     options.num_threads                = solverThreads();
 
+    if (runtime_diagnostics_) runtime_diagnostics_->beginOptimization(statedatalist.back());
+    auto *backend = runtime_diagnostics_ ? runtime_diagnostics_->backend() : nullptr;
+    if (backend && !backend->active()) backend = nullptr;
+
     // 状态参数
     addStateParameters(problem, statedatalist);
 
@@ -323,8 +328,23 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
 
     const auto probe_time = timelist.back();
     if (runtime_diagnostics_) {
-        runtime_diagnostics_->beginOptimization(statedatalist.back());
+        if (backend) {
+            std::vector<std::uint64_t> episodes;
+            for (const auto &state : statedatalist) episodes.push_back(stationary_states_.diagnosticEpisode(state.stable_id));
+            backend->stationaryContext(diagnostic_monitor_, stationary_anchor_state_, stationary_attitude_state_,
+                                       statedatalist, episodes);
+            if (is_use_visual_) {
+                backend->parameter(extrinsic_b_c_, {0, NAN, "camera_extrinsic"});
+                for (const auto &[id, frame] : visual_map_->keyframes())
+                    backend->parameter(&frame->timeDelayEst(), {0, frame->stamp(), "camera_td"});
+            }
+            if (is_use_lidar_) {
+                backend->parameter(extrinsic_b_l_, {0, NAN, "lidar_extrinsic"});
+                backend->parameter(extrinsic_b_l_ + 7, {0, NAN, "lidar_td"});
+            }
+        }
         runtime_diagnostics_->stage("before", problem, statedatalist);
+        if (backend) backend->snapshot(problem, options, second_num_iterations, statedatalist);
     }
     jump_probe::graph(probe_time, "first_before", problem, statedatalist);
     jump_probe::imu(probe_time, preintegrationlist, statedatalist);
@@ -501,7 +521,14 @@ void Optimizer::lidarFrameToMapOptimization(lidar::LidarFrame::Ptr frame) {
         residual_block.emplace_back(residual_block_id, feature);
     }
 
+    auto *backend = runtime_diagnostics_ ? runtime_diagnostics_->backend() : nullptr;
+    if (backend && !backend->active()) backend = nullptr;
+    Eigen::Matrix<double, 7, 1> diagnostic_initial;
+    ceres::Solver::Summary diagnostic_first;
+    if (backend) diagnostic_initial = Eigen::Map<const Eigen::Matrix<double, 7, 1>>(frame->frameToMapPose());
+
     solver.Solve(options, &problem, &summary);
+    if (backend) diagnostic_first = summary;
     ResidualOutliers lidar_outliers = lidarOutlierCullingByChi2(problem, residual_block);
     int outliers_count              = 0;
     for (const auto &outlier : lidar_outliers) {
@@ -536,8 +563,9 @@ void Optimizer::lidarFrameToMapOptimization(lidar::LidarFrame::Ptr frame) {
     vector<std::pair<const double *, const double *>> covariance_blocks;
     covariance_blocks.push_back(std::make_pair(frame->frameToMapPose(), frame->frameToMapPose()));
 
-    if (covariance.Compute(covariance_blocks, &problem)) {
-        double covariance_pose[6 * 6];
+    const bool covariance_ok = covariance.Compute(covariance_blocks, &problem);
+    double covariance_pose[6 * 6];
+    if (covariance_ok) {
         covariance.GetCovarianceBlockInTangentSpace(frame->frameToMapPose(), frame->frameToMapPose(), covariance_pose);
         for (int k = 0; k < 6; k++) {
             frame->frameToMapPoseStd()[k] = sqrt(covariance_pose[k * 6 + k]);
@@ -545,6 +573,15 @@ void Optimizer::lidarFrameToMapOptimization(lidar::LidarFrame::Ptr frame) {
     } else {
         LOGW << "Failed to calculate frame-to-map pose covaraince";
         memcpy(frame->frameToMapPoseStd(), prior_pose_std, sizeof(double) * 6);
+    }
+    if (backend) {
+        Eigen::Matrix<double, 6, 6, Eigen::RowMajor> covariance_view =
+            Eigen::Matrix<double, 6, 6, Eigen::RowMajor>::Constant(NAN);
+        if (covariance_ok) covariance_view = Eigen::Map<const Eigen::Matrix<double, 6, 6, Eigen::RowMajor>>(covariance_pose);
+        const auto &map = frame->diagnosticGlobalMap();
+        backend->localF2m(problem, frame->frameToMapPose(), diagnostic_initial, frame->id(), frame->stamp(),
+            map.generation, map.points, map.inserted_frames, features.size(), residual_block.size(), outliers_count,
+            covariance_ok, covariance_view, frame->frameToMapPoseStd(), diagnostic_first, summary);
     }
     LOGI << timecost.costInMillisecond("LiDAR frame to map optimization") << " with " << residual_block.size()
          << " features and " << outliers_count << " outliers";
@@ -1058,8 +1095,16 @@ bool Optimizer::marginalization(deque<double> &timelist, deque<StateData> &state
             });
     }
 
+    auto *backend = runtime_diagnostics_ ? runtime_diagnostics_->backend() : nullptr;
+    if (backend && !backend->active()) backend = nullptr;
+    YAML::Node diagnostic_inputs;
+    if (backend) diagnostic_inputs = backend_diag::Codec::priorInputs(*marginalization_info);
+    const auto diagnostic_start = backend ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
     // 边缘化处理
     marginalization_info->marginalization();
+    const double diagnostic_marg_ms = backend ?
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diagnostic_start).count() : 0.;
 
     // 保留的数据, 使用独立ID
     std::unordered_map<long, double *> address;
@@ -1079,6 +1124,8 @@ bool Optimizer::marginalization(deque<double> &timelist, deque<StateData> &state
         address[parameters_ids[reinterpret_cast<long>(extrinsic_b_l_ + 7)]] = &extrinsic_b_l_[7];
     }
     last_marginalization_parameter_blocks_ = marginalization_info->getParamterBlocks(address);
+    if (backend) backend->marginalization(diagnostic_inputs, *marginalization_info, statedatalist, num_marg,
+                                          last_marginalization_parameter_blocks_, diagnostic_marg_ms);
     jump_probe::prior(timelist.back(), *marginalization_info, statedatalist, num_marg,
                       last_marginalization_parameter_blocks_, marginalized_zupt, marginalized_relative);
     last_marginalization_info_             = std::move(marginalization_info);
@@ -1362,6 +1409,8 @@ void Optimizer::addLidarParameters(ceres::Problem &problem) {
 
 void Optimizer::addDepthMappointMscFactors(ceres::Problem &problem, bool isusekernel, const deque<double> &timelist,
                                            deque<StateData> &statedatalist) {
+    auto *backend = runtime_diagnostics_ ? runtime_diagnostics_->backend() : nullptr;
+    if (backend && !backend->active()) backend = nullptr;
     auto loss_function = new ceres::HuberLoss(1.0);
     for (const auto &mappoint : depth_mappoints_) {
         if (!mappoint || mappoint->isOutlier()) {
@@ -1385,6 +1434,7 @@ void Optimizer::addDepthMappointMscFactors(ceres::Problem &problem, bool isuseke
 
         // 需要保存的信息
         int num_frames = 1;
+        std::vector<std::uint64_t> diagnostic_observations;
 
         vector<double *> msc_factor_paras;
         msc_factor_paras.push_back(statedatalist[ref_frame_index].pose);
@@ -1416,6 +1466,7 @@ void Optimizer::addDepthMappointMscFactors(ceres::Problem &problem, bool isuseke
             num_frames++;
             msc_factor_paras.push_back(statedatalist[obs_frame_index].pose);
             msc_factor_paras.push_back(&obs_frame->timeDelayEst());
+            if (backend) diagnostic_observations.push_back(obs_frame->id());
 
             auto factor = std::make_shared<ReprojectionFactor>(
                 ref_frame_pc, obs_frame_pc, ref_feature->velocityInPixel(), obs_feature->velocityInPixel(),
@@ -1432,12 +1483,18 @@ void Optimizer::addDepthMappointMscFactors(ceres::Problem &problem, bool isuseke
 
         // 添加MSC因子
         auto msc_factor = new LiDARDepthMscFactor(msc_factor_costs, num_frames, mappoint->depth());
-        problem.AddResidualBlock(msc_factor, loss_function, msc_factor_paras);
+        const auto id = problem.AddResidualBlock(msc_factor, loss_function, msc_factor_paras);
+        if (backend) backend->tag(id, {-1, static_cast<std::int64_t>(ref_frame->id()),
+            static_cast<std::int64_t>(mappoint->id()), std::move(diagnostic_observations), mappoint->depth(),
+            mappoint->lidarDepth(), VISUAL_LANDMARK_LIDAR_DEPTH_STD, false});
     }
 }
 
 void Optimizer::depthOnlyOptimization(const deque<double> &timelist, deque<StateData> &statedatalist) {
     TimeCost timecost;
+    auto *backend = runtime_diagnostics_ ? runtime_diagnostics_->backend() : nullptr;
+    if (backend && !backend->active()) backend = nullptr;
+    std::vector<std::pair<ceres::ResidualBlockId, backend_diag::FactorMetadata>> diagnostic_factors;
 
     ceres::Problem problem;
     ceres::Solver solver;
@@ -1497,7 +1554,10 @@ void Optimizer::depthOnlyOptimization(const deque<double> &timelist, deque<State
         double *inverse_depth = &visual_mappoints_[mappoint->id()];
 
         auto factor = DepthFactor::create(mappoint->lidarDepth(), VISUAL_LANDMARK_LIDAR_DEPTH_STD);
-        problem.AddResidualBlock(factor, loss_function, inverse_depth);
+        const auto depth_id = problem.AddResidualBlock(factor, loss_function, inverse_depth);
+        if (backend) diagnostic_factors.push_back({depth_id, {-1, static_cast<std::int64_t>(ref_frame->id()),
+            static_cast<std::int64_t>(mappoint->id()), {}, 1. / *inverse_depth, mappoint->lidarDepth(),
+            VISUAL_LANDMARK_LIDAR_DEPTH_STD, false}});
 
         // 所有的观测
         for (const auto &observation : mappoint->observations()) {
@@ -1522,13 +1582,27 @@ void Optimizer::depthOnlyOptimization(const deque<double> &timelist, deque<State
             auto factor = new ReprojectionFactor(ref_frame_pc, obs_frame_pc, ref_feature->velocityInPixel(),
                                                  obs_feature->velocityInPixel(), ref_frame->timeDelay(),
                                                  obs_frame->timeDelay(), optimize_reprojection_factor_std_);
-            problem.AddResidualBlock(factor, loss_function, statedatalist[ref_frame_index].pose,
-                                     statedatalist[obs_frame_index].pose, extrinsic_b_c_, inverse_depth,
-                                     &ref_frame->timeDelayEst(), &obs_frame->timeDelayEst());
+            const auto id = problem.AddResidualBlock(factor, loss_function, statedatalist[ref_frame_index].pose,
+                statedatalist[obs_frame_index].pose, extrinsic_b_c_, inverse_depth,
+                &ref_frame->timeDelayEst(), &obs_frame->timeDelayEst());
+            if (backend) diagnostic_factors.push_back({id, {-1, static_cast<std::int64_t>(ref_frame->id()),
+                static_cast<std::int64_t>(mappoint->id()), {obs_frame->id()}, 1. / *inverse_depth,
+                mappoint->lidarDepth(), VISUAL_LANDMARK_LIDAR_DEPTH_STD, false}});
         }
     }
 
+    if (backend)
+        for (std::size_t i = 0; i < diagnostic_factors.size(); ++i)
+            backend->auxiliaryVisual("depth_only_before", problem, diagnostic_factors[i].first,
+                                     diagnostic_factors[i].second, i + 1);
     solver.Solve(options, &problem, &summary);
+    if (backend) {
+        for (std::size_t i = 0; i < diagnostic_factors.size(); ++i) {
+            auto &[id, metadata] = diagnostic_factors[i];
+            metadata.depth = 1. / visual_mappoints_.at(metadata.landmark);
+            backend->auxiliaryVisual("depth_only_after", problem, id, metadata, i + 1);
+        }
+    }
     // timecosts_[3] = timecost.costInMillisecond();
     // LOGI << summary.BriefReport();
     LOGI << timecost.costInMillisecond("Depth only optimization");
@@ -1537,6 +1611,8 @@ void Optimizer::depthOnlyOptimization(const deque<double> &timelist, deque<State
 Residuals Optimizer::addReprojectionFactors(ceres::Problem &problem, bool isusekernel, const deque<double> &timelist,
                                             deque<StateData> &statedatalist) {
     Residuals residual_ids;
+    auto *backend = runtime_diagnostics_ ? runtime_diagnostics_->backend() : nullptr;
+    if (backend && !backend->active()) backend = nullptr;
 
     if (visual_map_->keyframes().size() < 2) {
         return residual_ids;
@@ -1604,6 +1680,8 @@ Residuals Optimizer::addReprojectionFactors(ceres::Problem &problem, bool isusek
                                                           statedatalist[farthest_frame_index].pose, extrinsic_b_c_,
                                                           &ref_frame->timeDelayEst(), &farthest_frame->timeDelayEst());
         residual_ids.push_back(residual_block_id);
+        if (backend) backend->tag(residual_block_id, {-1, static_cast<std::int64_t>(ref_frame->id()),
+            static_cast<std::int64_t>(mappoint->id()), {farthest_frame->id()}, mappoint->depth(), NAN, NAN, true});
 
         // 所有的观测
         for (const auto &observation : mappoint->observations()) {
@@ -1636,6 +1714,9 @@ Residuals Optimizer::addReprojectionFactors(ceres::Problem &problem, bool isusek
                 statedatalist[farthest_frame_index].pose, extrinsic_b_c_, &ref_frame->timeDelayEst(),
                 &obs_frame->timeDelayEst(), &farthest_frame->timeDelayEst());
             residual_ids.push_back(residual_block_id);
+            if (backend) backend->tag(residual_block_id, {-1, static_cast<std::int64_t>(ref_frame->id()),
+                static_cast<std::int64_t>(mappoint->id()), {obs_frame->id(), farthest_frame->id()},
+                mappoint->depth(), NAN, NAN, true});
         }
     }
 
@@ -1661,6 +1742,8 @@ Residuals Optimizer::addReprojectionFactors(ceres::Problem &problem, bool isusek
 LidarResiduals Optimizer::addLidarFactors(ceres::Problem &problem, bool isusekernel, const deque<double> &timelist,
                                           deque<StateData> &statedatalist) {
     LidarResiduals residual_block;
+    auto *backend = runtime_diagnostics_ ? runtime_diagnostics_->backend() : nullptr;
+    if (backend && !backend->active()) backend = nullptr;
 
     const auto &keyframes = lidar_map_->keyframes();
     if (keyframes.empty()) {
@@ -1678,6 +1761,14 @@ LidarResiduals Optimizer::addLidarFactors(ceres::Problem &problem, bool isuseker
         [&](std::unique_ptr<ceres::CostFunction> factor, vector<double *> blocks, const vector<int> &,
             const lidar::LidarFeature::Ptr &feature) {
             auto id = problem.AddResidualBlock(factor.release(), loss, blocks);
+            if (backend) {
+                backend_diag::FactorMetadata meta;
+                meta.cull = true;
+                for (std::size_t k = 0; k < keyframes.size(); ++k)
+                    if (frames_index[k] >= 0 && std::find(blocks.begin(), blocks.end(), statedatalist[frames_index[k]].pose) != blocks.end())
+                        meta.observations.push_back(keyframes[k]->id());
+                backend->tag(id, std::move(meta));
+            }
             unused_loss.release(); // The problem owns the shared loss after the first residual.
             residual_block.emplace_back(id, feature);
         });
@@ -1712,11 +1803,23 @@ LidarResiduals Optimizer::addLidarFactors(ceres::Problem &problem, bool isuseker
         // 添加位姿约束
         if (last_frame->globalMapFeatures().size()) {
             auto factor = new LiDARPoseFactor(last_frame->frameToMapPose(), last_frame->frameToMapPoseStd());
-            problem.AddResidualBlock(factor, nullptr, statedatalist[last_index].pose, extrinsic_b_l_);
+            const auto id = problem.AddResidualBlock(factor, nullptr, statedatalist[last_index].pose, extrinsic_b_l_);
+            if (backend) {
+                backend_diag::FactorMetadata meta;
+                meta.source = last_frame->id();
+                meta.reference = last_frame->diagnosticGlobalMap().generation;
+                backend->tag(id, std::move(meta));
+            }
         }
         if (cur_frame->globalMapFeatures().size()) {
             auto factor = new LiDARPoseFactor(cur_frame->frameToMapPose(), cur_frame->frameToMapPoseStd());
-            problem.AddResidualBlock(factor, nullptr, statedatalist[cur_index].pose, extrinsic_b_l_);
+            const auto id = problem.AddResidualBlock(factor, nullptr, statedatalist[cur_index].pose, extrinsic_b_l_);
+            if (backend) {
+                backend_diag::FactorMetadata meta;
+                meta.source = cur_frame->id();
+                meta.reference = cur_frame->diagnosticGlobalMap().generation;
+                backend->tag(id, std::move(meta));
+            }
         }
     }
 

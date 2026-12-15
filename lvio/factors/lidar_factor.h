@@ -28,7 +28,10 @@
 
 using std::vector;
 
+namespace backend_diag { struct Codec; }
+
 class LidarBAFactor : public ceres::CostFunction {
+    friend struct ::backend_diag::Codec;
 
 public:
     LidarBAFactor(vector<Vector3d> points_lidar, vector<Vector3d> vels, vector<Vector3d> omegas, vector<double> tds,
@@ -48,6 +51,7 @@ private:
 };
 
 class LidarFactor : public ceres::SizedCostFunction<1, 7, 7, 7, 1> {
+    friend struct ::backend_diag::Codec;
 
 public:
     LidarFactor(const PointType &point_lidar, Vector3d normal_vector, Vector3d center, double std, Vector3d vel0,
@@ -68,6 +72,7 @@ private:
 };
 
 class LidarFrameToMapFactor : public ceres::SizedCostFunction<1, 7> {
+    friend struct ::backend_diag::Codec;
 
 public:
     LidarFrameToMapFactor(const PointType &point_lidar, Vector3d normal_vector, Vector3d center, double std);

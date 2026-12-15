@@ -141,6 +141,14 @@ public:
         return features_;
     }
 
+    struct DiagnosticGlobalMap {
+        std::uint64_t generation{};
+        int points{};
+        std::vector<std::uint64_t> inserted_frames;
+    };
+    const DiagnosticGlobalMap &diagnosticGlobalMap() const { return diagnostic_global_map_; }
+    void setDiagnosticGlobalMap(const DiagnosticGlobalMap &map) { diagnostic_global_map_ = map; }
+
     std::vector<LidarFeature::Ptr> &globalMapFeatures() {
         return global_map_features_;
     }
@@ -198,6 +206,7 @@ public:
     }
 
 private:
+    DiagnosticGlobalMap diagnostic_global_map_;
     PointCloudCustomPtr raw_pointcloud_; // 未补偿畸变的原始点云
 
     // 点云及其对应的特

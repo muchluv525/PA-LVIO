@@ -28,6 +28,7 @@
 #include "factors/marginalization_info.h"
 #include "stationary/diagnostics.h"
 #include "stationary/recovery.h"
+#include "stationary/monitor.h"
 #include "stationary/condensed_edges.h"
 #include "preintegration/preintegration.h"
 
@@ -68,6 +69,7 @@ public:
 
     const vector<double> &reprojectionError();
 
+    void setDiagnosticStationaryMonitor(const stationary::Monitor *monitor) { diagnostic_monitor_ = monitor; }
     void setRuntimeDiagnostics(runtime_diag::Logger *logger) { runtime_diagnostics_ = logger; }
 
     void constructPrior(const StateData &statedata, bool is_zero_velocity);
@@ -125,6 +127,7 @@ private:
 
     void lidarFrameToMapOptimization(lidar::LidarFrame::Ptr frame);
     std::unique_ptr<stationary::LidarInformation> stationary_information_;
+    const stationary::Monitor *diagnostic_monitor_{};
     runtime_diag::Logger *runtime_diagnostics_{nullptr};
     Vector3d stationary_axis_body_ = Vector3d::UnitX();
     stationary::Recovery stationary_states_;

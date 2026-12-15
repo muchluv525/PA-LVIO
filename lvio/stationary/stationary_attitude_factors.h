@@ -6,9 +6,12 @@
 #include <ceres/autodiff_cost_function.h>
 #include <ceres/sized_cost_function.h>
 
+namespace backend_diag { struct Codec; }
+
 namespace stationary {
 
 class AttitudeHold final : public ceres::SizedCostFunction<3, 7> {
+    friend struct ::backend_diag::Codec;
 public:
     AttitudeHold(const Eigen::Quaterniond &reference, double sigma)
         : reference_(reference), inverse_std_(1.0 / sigma) {}

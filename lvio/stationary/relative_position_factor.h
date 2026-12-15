@@ -3,9 +3,12 @@
 #include "stationary/recovery.h"
 #include <ceres/sized_cost_function.h>
 
+namespace backend_diag { struct Codec; }
+
 namespace stationary {
 
 class RelativePositionFactor final : public ceres::SizedCostFunction<3, 7, 7> {
+    friend struct ::backend_diag::Codec;
 public:
     explicit RelativePositionFactor(double sigma) : sigma_(sigma) {}
 

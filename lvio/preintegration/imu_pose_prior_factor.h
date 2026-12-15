@@ -22,7 +22,10 @@
 
 #include <ceres/ceres.h>
 
+namespace backend_diag { struct Codec; }
+
 class ImuPosePriorFactor : public ceres::CostFunction {
+    friend struct ::backend_diag::Codec;
 
 public:
     ImuPosePriorFactor(double *pose, double *std) {

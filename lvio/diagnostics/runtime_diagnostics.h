@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+namespace backend_diag { class Review; }
+
 namespace runtime_diag {
 
 struct InitializationAttempt {
@@ -58,6 +60,8 @@ public:
     void beginOptimization(const IntegrationStateData &latest);
     void stage(std::string_view name, const ceres::Problem &problem,
                const std::deque<IntegrationStateData> &states, const ceres::Solver::Summary *summary = nullptr);
+    backend_diag::Review *backend() const { return backend_.get(); }
+    const std::vector<std::pair<double, double>> &focusWindows() const { return focus_; }
     bool sample() const { return detailed_; }
     void marginalization(const MarginalizationObservation &observation);
     void propagation(std::string_view kind, const IntegrationState &seed, const IntegrationState &before,
@@ -83,6 +87,7 @@ private:
                         const std::deque<IntegrationStateData> &states);
     void writeState(std::ostream &out, std::string_view stage, const IntegrationStateData &state);
 
+    std::shared_ptr<backend_diag::Review> backend_;
     Context context_;
     std::deque<Correction> recent_;
     IntegrationStateData before_{};

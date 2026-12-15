@@ -26,7 +26,10 @@
 
 #include <ceres/ceres.h>
 
+namespace backend_diag { struct Codec; }
+
 class PreintegrationFactor : public ceres::CostFunction {
+    friend struct ::backend_diag::Codec;
 
 public:
     PreintegrationFactor() = delete;

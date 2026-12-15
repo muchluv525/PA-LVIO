@@ -198,6 +198,8 @@ LVIO::LVIO(const string &configfile, const string &outputpath, visual::VisualDra
     // 优化对象
     optimizer_ = std::make_shared<Optimizer>(configfile, integration_parameters_, visual_map_, camera_, lidar_map_);
     optimizer_->setRuntimeDiagnostics(runtime_diagnostics_.get());
+    if (runtime_diagnostics_ && runtime_diagnostics_->backend() && lidar_map_)
+        lidar_map_->setBackendDiagnosticWindows(runtime_diagnostics_->focusWindows());
     const auto stationary_config = config["stationary_recovery"];
     const bool stationary_logs = stationary_config && stationary_config["diagnostics"].as<bool>(false);
     stationary_updates_ = is_use_visual_ && stationary_config &&
@@ -774,6 +776,8 @@ bool LVIO::lvioOptimizationProcessing() {
     if (stationary_diagnostics_) {
         stationary_diagnostics_->states(solve_time, "before", statedatalist_);
     }
+    if (runtime_diagnostics_ && runtime_diagnostics_->backend())
+        optimizer_->setDiagnosticStationaryMonitor(stationary_diagnostics_ ? &stationary_diagnostics_->monitor() : nullptr);
     optimizer_->optimization(timelist_, statedatalist_, preintegrationlist_);
     jump_probe::event(solve_time, "optimization_end", log_episode, 0, statedatalist_, log_duration, "after_ceres");
     if (stationary_diagnostics_) {

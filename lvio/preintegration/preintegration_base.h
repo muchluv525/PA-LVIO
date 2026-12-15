@@ -28,7 +28,10 @@
 #include <memory>
 #include <vector>
 
+namespace backend_diag { struct Codec; }
+
 class PreintegrationBase {
+    friend struct ::backend_diag::Codec;
 
 public:
     PreintegrationBase(const std::shared_ptr<const IntegrationParameters> parameters, const IMU &imu0,

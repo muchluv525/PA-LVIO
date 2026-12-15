@@ -25,7 +25,10 @@
 
 #include <ceres/ceres.h>
 
+namespace backend_diag { struct Codec; }
+
 class DepthFactor {
+    friend struct ::backend_diag::Codec;
 
 public:
     DepthFactor(double depth, double std)
@@ -48,6 +51,7 @@ private:
 };
 
 class PoseOnlyDepthFactor : public ceres::SizedCostFunction<1, 7, 7, 7, 1, 1> {
+    friend struct ::backend_diag::Codec;
 
 public:
     PoseOnlyDepthFactor() = delete;

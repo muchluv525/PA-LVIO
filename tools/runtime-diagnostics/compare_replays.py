@@ -37,6 +37,8 @@ def run_case(args, image_id, profile, name, enabled):
     settings["runtime_diagnostics"] = {"enabled": enabled, "frame_every_n": args.frame_every,
                                         "optimization_every_n": args.optimization_every,
                                         "focus_sensor_windows": args.focus}
+    if args.backend_review and name == "on":
+        settings["runtime_diagnostics"]["backend_review"] = True
     settings["outputpath"] = "/run-case"
     settings["is_use_visualization"] = False
     settings["is_make_outputdir"] = False
@@ -149,6 +151,7 @@ def main():
     parser.add_argument("--image", default=DEFAULT_IMAGE)
     parser.add_argument("--cpus")
     parser.add_argument("--rate", type=float, default=1.)
+    parser.add_argument("--backend-review", action="store_true")
     parser.add_argument("--focus", type=float, nargs=2, action="append", default=[])
     parser.add_argument("--frame-every", type=int, default=10)
     parser.add_argument("--optimization-every", type=int, default=20)

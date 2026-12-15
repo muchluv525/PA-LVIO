@@ -26,7 +26,10 @@
 #include <memory>
 #include <unordered_map>
 
+namespace backend_diag { struct Codec; }
+
 class MarginalizationInfo {
+    friend struct ::backend_diag::Codec;
 
 public:
     MarginalizationInfo() = default;

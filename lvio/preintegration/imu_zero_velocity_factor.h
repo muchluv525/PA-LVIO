@@ -22,7 +22,10 @@
 
 #include <ceres/ceres.h>
 
+namespace backend_diag { struct Codec; }
+
 class ImuZeroVelocityFactor : public ceres::CostFunction {
+    friend struct ::backend_diag::Codec;
 
 public:
     explicit ImuZeroVelocityFactor(double vel_std)

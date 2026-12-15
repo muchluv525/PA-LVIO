@@ -27,7 +27,10 @@
 
 using std::vector;
 
+namespace backend_diag { struct Codec; }
+
 class LiDARDepthMscFactor : public ceres::CostFunction {
+    friend struct ::backend_diag::Codec;
 
 public:
     LiDARDepthMscFactor(const vector<std::shared_ptr<ceres::CostFunction>> costs, int num_frames,

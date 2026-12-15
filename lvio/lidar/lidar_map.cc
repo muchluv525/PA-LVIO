@@ -192,6 +192,10 @@ void LidarMap::addNewPointsToGlobalMap(LidarFrame::Ptr frame) {
     } else {
         global_map_ikd_tree_->build(pointcloud_world->points);
     }
+    if (!backend_windows_.empty()) {
+        ++diagnostic_global_map_.generation;
+        diagnostic_global_map_.inserted_frames.push_back(frame->id());
+    }
 
     frame_to_map_mutex_.unlock();
 }
@@ -540,6 +544,13 @@ bool LidarMap::updateLidarFeaturesInMap() {
     // 关联全局地图
     if (is_use_frame_to_map_ && global_map_ikd_tree_->size()) {
         frame_to_map_mutex_.lock();
+        if (std::any_of(backend_windows_.begin(), backend_windows_.end(), [&](const auto &range) {
+                return cur_frame->stamp() >= range.first && cur_frame->stamp() <= range.second;
+            })) {
+            diagnostic_global_map_.points = global_map_ikd_tree_->size();
+            keyframes_.front()->setDiagnosticGlobalMap(diagnostic_global_map_);
+            cur_frame->setDiagnosticGlobalMap(diagnostic_global_map_);
+        }
         int last_num_features = findFeaturesInGlobalMap(global_map_ikd_tree_, keyframes_.front());
         int cur_num_features  = findFeaturesInGlobalMap(global_map_ikd_tree_, cur_frame);
         frame_to_map_mutex_.unlock();

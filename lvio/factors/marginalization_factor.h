@@ -26,7 +26,10 @@
 #include <ceres/ceres.h>
 #include <memory>
 
+namespace backend_diag { struct Codec; }
+
 class MarginalizationFactor : public ceres::CostFunction {
+    friend struct ::backend_diag::Codec;
 
 public:
     MarginalizationFactor() = delete;

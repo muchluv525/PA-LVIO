@@ -24,6 +24,11 @@ public:
     void forget(std::uint64_t id) { episodes_.erase(id); }
     bool has(std::uint64_t id) const { return episodes_.find(id) != episodes_.end(); }
 
+    std::uint64_t diagnosticEpisode(std::uint64_t id) const {
+        const auto it = episodes_.find(id);
+        return it == episodes_.end() ? 0 : it->second;
+    }
+
     bool sameEpisode(std::uint64_t first, std::uint64_t second) const {
         const auto first_episode = episodes_.find(first);
         const auto second_episode = episodes_.find(second);

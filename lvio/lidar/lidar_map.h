@@ -43,6 +43,10 @@ using std::vector;
 class LidarMap {
 
 public:
+    void setBackendDiagnosticWindows(const std::vector<std::pair<double, double>> &windows) {
+        backend_windows_ = windows;
+    }
+
     typedef std::shared_ptr<LidarMap> Ptr;
     typedef std::unique_lock<std::mutex> Lock;
 
@@ -125,6 +129,8 @@ private:
     bool is_use_frame_to_map_{false};
     ikd_Tree::KD_TREE<PointType>::Ptr global_map_ikd_tree_{nullptr};
     std::mutex frame_to_map_mutex_;
+    std::vector<std::pair<double, double>> backend_windows_;
+    LidarFrame::DiagnosticGlobalMap diagnostic_global_map_;
 
     // 雷达数据
     std::deque<LidarFrame::Ptr> keyframes_;

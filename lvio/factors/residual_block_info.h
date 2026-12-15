@@ -27,7 +27,10 @@
 #define POSE_LOCAL_SIZE 6
 #define POSE_GLOBAL_SIZE 7
 
+namespace backend_diag { struct Codec; }
+
 class ResidualBlockInfo {
+    friend struct ::backend_diag::Codec;
 
 public:
     ResidualBlockInfo(std::shared_ptr<ceres::CostFunction> cost_function,

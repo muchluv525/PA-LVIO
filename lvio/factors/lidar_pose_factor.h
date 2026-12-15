@@ -118,7 +118,10 @@
 //     Eigen::Matrix<double, 6, 6, Eigen::RowMajor> sqrt_info_;
 // };
 
+namespace backend_diag { struct Codec; }
+
 class LiDARPoseFactor : public ceres::SizedCostFunction<6, 7, 7> {
+    friend struct ::backend_diag::Codec;
 
 public:
     LiDARPoseFactor(double *pose, double *std) {

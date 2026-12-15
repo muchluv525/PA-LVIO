@@ -83,6 +83,7 @@ public:
     }
 
     std::uint64_t episode() const { return episode_; }
+    double diagnosticLastEvaluation() const { return last_evaluation_; }
     double confirmedSince() const { return confirmed_since_; }
     const MotionStatistics &statistics() const { return stats_; }
 

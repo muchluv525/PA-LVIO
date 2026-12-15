@@ -25,7 +25,10 @@
 
 #include <ceres/ceres.h>
 
+namespace backend_diag { struct Codec; }
+
 class ReprojectionFactor : public ceres::SizedCostFunction<2, 7, 7, 7, 1, 1, 1> {
+    friend struct ::backend_diag::Codec;
 
 public:
     ReprojectionFactor() = delete;
@@ -47,6 +50,7 @@ private:
 };
 
 class PoseOnlyReprojectionFactor : public ceres::SizedCostFunction<2, 7, 7, 7, 7, 1, 1, 1> {
+    friend struct ::backend_diag::Codec;
 
 public:
     PoseOnlyReprojectionFactor() = delete;
@@ -68,6 +72,7 @@ private:
 };
 
 class PoseOnlyTwoViewReprojectionFactor : public ceres::SizedCostFunction<2, 7, 7, 7, 1, 1> {
+    friend struct ::backend_diag::Codec;
 
 public:
     PoseOnlyTwoViewReprojectionFactor() = delete;

@@ -3,9 +3,12 @@
 #include <Eigen/Core>
 #include <ceres/sized_cost_function.h>
 
+namespace backend_diag { struct Codec; }
+
 namespace stationary {
 
 class PositionHoldFactor final : public ceres::SizedCostFunction<3, 7> {
+    friend struct ::backend_diag::Codec;
 public:
     PositionHoldFactor(const Eigen::Vector3d &reference, double sigma)
         : reference_(reference), inverse_sigma_(1.0 / sigma) {}
