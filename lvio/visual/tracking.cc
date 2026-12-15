@@ -93,6 +93,7 @@ Tracking::Tracking(Camera::Ptr camera, VisualMap::Ptr map, VisualDrawer::Ptr dra
         cv::cuda::SparsePyrLKOpticalFlow::create(cv::Size(21, 21), 3, TRACK_MAX_ITERATION, is_initial_flow);
 
     configureMapTracking(config["visual"], outputpath);
+    configurePyramidFactorial(config["visual"], outputpath);
 
     frame_ref_ = nullptr;
     frame_cur_ = nullptr;
@@ -1215,9 +1216,187 @@ void Tracking::experimentMapTracking(const vector<cv::Point2f> &previous, const 
 
 
 
-bool Tracking::trackMappoint() {
+void Tracking::configurePyramidFactorial(const YAML::Node &visual, const string &outputpath) {
+    if (!visual["map_point_factorial_seed"]) return;
+    const auto seed = visual["map_point_factorial_seed"].as<string>();
+    const int level = visual["map_point_factorial_max_level"].as<int>(1);
+    pyramid_shadow_ = visual["map_point_factorial_shadow_all"].as<bool>(false);
+    const bool audit = visual["map_point_factorial_audit"].as<bool>(false) || pyramid_shadow_;
+    const int method = seed == "ins" ? 0 : seed == "fixed_center" ? 1 : seed == "none" ? 2 : -1;
+    if (method < 0 || (level != 1 && level != 3) || track_aiding_source_ != AIDING_INS ||
+        map_mode_ != MapMode::Ins || map_audit_ || (pyramid_shadow_ && (method != 0 || level != 1 || map_focus_.empty()))) {
+        throw std::invalid_argument("Invalid map-point seed/level or factorial shadow configuration");
+    }
+    pyramid_group_ = method * 2 + (level == 3);
+    for (int i = 0; i < 6; ++i) {
+        if (!pyramid_shadow_ && (i != pyramid_group_ || i == 0)) continue;
+        pyramid_lk_[i] = cv::cuda::SparsePyrLKOpticalFlow::create(
+            {21, 21}, i % 2 ? 3 : 1, TRACK_MAX_ITERATION, i < 4);
+    }
+    if (!audit) return;
+    pyramid_detail_.open(outputpath + "/map_point_pyramid_factorial_raw.csv");
+    pyramid_summary_.open(outputpath + "/map_point_pyramid_factorial_frame.csv");
+    if (!pyramid_detail_ || !pyramid_summary_) throw std::runtime_error("Cannot open map-point factorial logs");
+    pyramid_detail_ << "frame_id,previous_frame_id,sensor_time,previous_sensor_time,state_time,landmark_id,reference_frame_id,"
+        "point_order,experiment_group,origin,seed_mode,max_level,previous_pixel_x,previous_pixel_y,initial_pixel_x,"
+        "initial_pixel_y,ins_x,ins_y,fixed_x,fixed_y,ins_fixed_seed_px,ins_center_x,ins_center_y,ins_center_z,"
+        "previous_center_x,previous_center_y,previous_center_z,center_delta_x,center_delta_y,center_delta_z,"
+        "current_rotation_xyzw,map_point_world_x,map_point_world_y,map_point_world_z,forward_status,reverse_status,"
+        "forward_pixel_x,forward_pixel_y,reverse_pixel_x,reverse_pixel_y,forward_backward_error,border_valid,accepted,"
+        "reject_reason,seed_shift,patch_zncc,photometric_error,patch_texture_std,patch_samples,grid_previous,grid_forward\n"
+        << std::setprecision(17);
+    pyramid_summary_ << "frame_id,previous_frame_id,sensor_time,experiment_group,origin,input,forward,reverse,fb_pass,"
+        "outside,accepted,rejected,grid_coverage,seed_ms,upload_ms,forward_ms,reverse_ms,download_ms,tracking_time_ms,"
+        "cuda_calls,a1_status_errors,a1_max_seed_px,a1_max_forward_px,a1_max_reverse_px\n" << std::setprecision(17);
+}
 
-    const bool baseline = map_mode_ == MapMode::Ins;
+Tracking::PyramidFrame Tracking::capturePyramidFrame() const {
+    PyramidFrame frame;
+    frame.current = frame_cur_->pose();
+    frame.previous_center = frame_pre_->pose().t;
+    frame.world.reserve(mappoint_matched_.size());
+    for (const auto &point : mappoint_matched_) frame.world.push_back(point->pos());
+    return frame;
+}
+
+Tracking::MapBatch Tracking::runPyramidFlow(int group, const vector<cv::Point2f> &previous,
+                                           const PyramidFrame &frame, PyramidTiming &timing) {
+    TimeCost timer, seed_time;
+    MapBatch batch;
+    batch.flows.resize(previous.size());
+    auto predicted = previous;
+    if (group < 4) {
+        Pose pose = frame.current;
+        // Pose is T_wc. Camera::world2cam evaluates R_wc^T * (p_w - t_wc).
+        if (group >= 2) pose.t = frame.previous_center;
+        for (size_t i = 0; i < previous.size(); ++i)
+            predicted[i] = camera_->world2pixel(frame.world[i], pose);
+        camera_->distortPoints(predicted);
+    }
+    timing.seed = seed_time.costInMillisecond();
+    if (previous.empty()) return batch;
+
+    TimeCost upload;
+    cv::cuda::GpuMat start(previous), matched(predicted), forward, backward, returned;
+    timing.upload = upload.costInMillisecond();
+    TimeCost forward_time;
+    pyramid_lk_[group]->calc(image_pre_gpu_, image_cur_gpu_, start, matched, forward);
+    timing.forward = forward_time.costInMillisecond();
+    if (group < 4) returned = start;
+    TimeCost reverse_time;
+    pyramid_lk_[group]->calc(image_cur_gpu_, image_pre_gpu_, matched, returned, backward);
+    timing.reverse = reverse_time.costInMillisecond();
+    TimeCost download;
+    vector<cv::Point2f> target, reversed;
+    vector<uint8_t> fwd, rev;
+    matched.download(target);
+    returned.download(reversed);
+    forward.download(fwd);
+    backward.download(rev);
+    timing.download = download.costInMillisecond();
+    batch.ms = timer.costInMillisecond();
+    batch.calls = 2;
+    for (size_t i = 0; i < previous.size(); ++i) {
+        auto &flow = batch.flows[i];
+        flow.initial = predicted[i];
+        flow.tracked = target[i];
+        flow.reverse = reversed[i];
+        flow.attempted = true;
+        flow.forward = fwd[i];
+        flow.backward = rev[i];
+        flow.border = !isOnBorder(flow.tracked);
+        flow.fb = cv::norm(previous[i] - reversed[i]);
+    }
+    return batch;
+}
+
+void Tracking::recordPyramidFlow(int group, const vector<cv::Point2f> &previous, const PyramidFrame &frame,
+                                  MapBatch &batch, const PyramidTiming &timing, const MapBatch *original) {
+    if (!pyramid_summary_.is_open()) return;
+    constexpr const char *groups[]{"A1", "A3", "T1", "T3", "N1", "N3"};
+    constexpr const char *seeds[]{"ins","fixed_center","none"};
+    const char *origin = group && pyramid_group_ == 0 ? "shadow_cuda" : "adopted_cuda";
+    const auto now = frame_cur_->stamp() - frame_cur_->timeDelay();
+    const auto before = frame_pre_->stamp() - frame_pre_->timeDelay();
+    const auto grid_size = camera_->size();
+    size_t fwd{}, rev{}, fb{}, outside{}, errors{};
+    double seed_error{}, forward_error{}, reverse_error{};
+    vector<cv::Point2f> accepted;
+    const bool detail = mapTrackingInFocus();
+    if (detail) evaluateMapPatches(batch, previous);
+    Pose fixed = frame.current;
+    fixed.t = frame.previous_center;
+    const auto delta = frame.current.t - fixed.t;
+    const Quaterniond rotation(frame.current.R);
+    const auto compatible = [](const cv::Point2f &a, const cv::Point2f &b) {
+        if (finitePixel(a) && finitePixel(b)) return cv::norm(a-b);
+        return ((std::isnan(a.x) && std::isnan(b.x)) || a.x == b.x) &&
+               ((std::isnan(a.y) && std::isnan(b.y)) || a.y == b.y) ? 0. : INFINITY;
+    };
+    for (size_t i = 0; i < batch.flows.size(); ++i) {
+        const auto &v = batch.flows[i];
+        const bool good = v.flowValid();
+        fwd += v.forward;
+        rev += v.backward;
+        fb += v.forward && v.backward && v.fb < .5;
+        outside += v.forward && !v.border;
+        if (good && finitePixel(v.tracked)) accepted.push_back(v.tracked);
+        if (original) {
+            const auto &a = original->flows[i];
+            errors += a.forward != v.forward || a.backward != v.backward || a.border != v.border ||
+                      a.flowValid() != good;
+            seed_error = std::max(seed_error, compatible(v.initial, a.initial));
+            if (a.forward && v.forward) forward_error = std::max(forward_error, compatible(v.tracked, a.tracked));
+            if (a.backward && v.backward) reverse_error = std::max(reverse_error, compatible(v.reverse, a.reverse));
+        }
+        if (!detail) continue;
+        auto ins = camera_->world2pixel(frame.world[i], frame.current);
+        auto prior = camera_->world2pixel(frame.world[i], fixed);
+        camera_->distortPoint(ins);
+        camera_->distortPoint(prior);
+        const auto ref = mappoint_matched_[i]->referenceFrame();
+        const char *reason = good ? "accepted" : !v.forward ? "forward" : !v.backward ? "reverse" :
+            !v.border ? "border" : "forward_backward";
+        pyramid_detail_ << frame_cur_->id() << ',' << frame_pre_->id() << ',' << now << ',' << before << ','
+            << frame_cur_->stamp() << ',' << mappoint_matched_[i]->id() << ',';
+        if (ref) pyramid_detail_ << ref->id();
+        pyramid_detail_ << ',' << i << ',' << groups[group] << ',' << origin << ',' << seeds[group/2] << ','
+            << (group % 2 ? 3 : 1) << ',' << previous[i].x << ',' << previous[i].y << ',' << v.initial.x << ','
+            << v.initial.y << ',' << ins.x << ',' << ins.y << ',' << prior.x << ',' << prior.y << ','
+            << cv::norm(ins-prior) << ',' << frame.current.t.x() << ',' << frame.current.t.y() << ','
+            << frame.current.t.z() << ',' << fixed.t.x() << ',' << fixed.t.y() << ',' << fixed.t.z() << ','
+            << delta.x() << ',' << delta.y() << ',' << delta.z() << ',' << rotation.x() << ' ' << rotation.y() << ' '
+            << rotation.z() << ' ' << rotation.w() << ',' << frame.world[i].x() << ',' << frame.world[i].y() << ','
+            << frame.world[i].z() << ',' << v.forward << ',' << v.backward << ',' << v.tracked.x << ',' << v.tracked.y
+            << ',' << v.reverse.x << ',' << v.reverse.y << ',' << v.fb << ',' << v.border << ',' << good << ','
+            << reason << ',' << (v.forward ? cv::norm(v.initial-v.tracked) : NAN) << ',' << v.zncc << ',' << v.photo
+            << ',' << v.texture << ',' << v.samples << ',' << gridCell(previous[i],grid_size) << ',';
+        if (v.forward && v.border && finitePixel(v.tracked)) pyramid_detail_ << gridCell(v.tracked,grid_size);
+        pyramid_detail_ << '\n';
+    }
+    const auto count = std::count_if(batch.flows.begin(), batch.flows.end(), [](const auto &v){ return v.flowValid(); });
+    pyramid_summary_ << frame_cur_->id() << ',' << frame_pre_->id() << ',' << now << ',' << groups[group] << ','
+        << origin << ',' << previous.size() << ',' << fwd << ',' << rev << ',' << fb << ',' << outside << ','
+        << count << ',' << (previous.size() - count) << ',' << coveredCells(accepted, grid_size)/16. << ','
+        << timing.seed << ',' << timing.upload << ',' << timing.forward << ',' << timing.reverse << ','
+        << timing.download << ',' << batch.ms << ',' << batch.calls << ',';
+    if (original) {
+        pyramid_summary_ << errors << ',' << seed_error << ',' << forward_error << ',' << reverse_error;
+        if (errors || seed_error > 1e-5 || forward_error > 1e-5 || reverse_error > 1e-5)
+            throw std::runtime_error("Factorial A1 differs from original map-point tracking on identical ordered input");
+    } else pyramid_summary_ << ",,,";
+    pyramid_summary_ << '\n';
+}
+
+
+bool Tracking::trackMappoint() {
+    const bool factorial = pyramid_group_ >= 0;
+    const bool baseline = factorial ? pyramid_group_ == 0 : map_mode_ == MapMode::Ins;
+    const bool factorial_audit = pyramid_summary_.is_open();
+    const bool factorial_compare = pyramid_shadow_ && mapTrackingInFocus();
+    PyramidTiming timing;
+    std::optional<TimeCost> step_time;
+    if (factorial_audit && baseline) step_time.emplace();
     const bool focus = (map_audit_ || map_shadow_) && mapTrackingInFocus();
     const bool shadow = map_shadow_ && focus;
     if (map_shadow_ || map_mode_ == MapMode::ConstantVelocity || map_mode_ == MapMode::Multi) {
@@ -1252,6 +1431,13 @@ bool Tracking::trackMappoint() {
         }
     }
     if (pts2d_map.empty()) {
+        if (factorial_audit) {
+            const auto frame = capturePyramidFrame();
+            MapBatch empty;
+            recordPyramidFlow(pyramid_group_, pts2d_map, frame, empty, timing, factorial_compare ? &empty : nullptr);
+            if (factorial_compare)
+                for (int i = 1; i < 6; ++i) recordPyramidFlow(i, pts2d_map, frame, empty, timing);
+        }
         if (map_audit_) {
             vector<uint8_t> empty_status;
             vector<cv::Point2f> empty_pixels;
@@ -1268,16 +1454,30 @@ bool Tracking::trackMappoint() {
         // 预测的特征点像素坐标添加畸变, 用于跟踪
         camera_->distortPoints(pts2d_matched);
         vector<cv::Point2f> initial;
-        if (map_audit_ || shadow) initial = pts2d_matched;
+        if (step_time) timing.seed = step_time->costInMillisecond();
+        if (map_audit_ || shadow || factorial_audit) initial = pts2d_matched;
         std::optional<TimeCost> baseline_time;
-        if (map_audit_ || shadow) baseline_time.emplace();
+        if (map_audit_ || shadow || factorial_audit) baseline_time.emplace();
 
+        if (step_time) step_time->restart();
         pts2d_reverse = pts2d_map;
         cv::cuda::GpuMat pts2d_reverse_gpu(pts2d_reverse), pts2d_matched_gpu(pts2d_matched);
-    cv::cuda::GpuMat status_gpu, status_reverse_gpu;
+        cv::cuda::GpuMat status_gpu, status_reverse_gpu;
+        if (step_time) {
+            timing.upload = step_time->costInMillisecond();
+            step_time->restart();
+        }
 
         optical_flow_map_->calc(image_pre_gpu_, image_cur_gpu_, pts2d_reverse_gpu, pts2d_matched_gpu, status_gpu);
+        if (step_time) {
+            timing.forward = step_time->costInMillisecond();
+            step_time->restart();
+        }
         optical_flow_map_->calc(image_cur_gpu_, image_pre_gpu_, pts2d_matched_gpu, pts2d_reverse_gpu, status_reverse_gpu);
+        if (step_time) {
+            timing.reverse = step_time->costInMillisecond();
+            step_time->restart();
+        }
 
         pts2d_reverse_gpu.download(pts2d_reverse);
         pts2d_matched_gpu.download(pts2d_matched);
@@ -1287,10 +1487,14 @@ bool Tracking::trackMappoint() {
             MapBatch original;
             original.calls = 2;
             original.ms = baseline_time->costInMillisecond();
-            original.flows.resize(initial.size());
-            for (size_t i = 0; i < initial.size(); ++i) {
+            if (step_time) {
+                timing.download = step_time->costInMillisecond();
+                original.ms += timing.seed;
+            }
+            original.flows.resize(pts2d_map.size());
+            for (size_t i = 0; i < pts2d_map.size(); ++i) {
                 auto &flow = original.flows[i];
-                flow.initial = initial[i];
+                if (!initial.empty()) flow.initial = initial[i];
                 flow.tracked = pts2d_matched[i];
                 flow.reverse = pts2d_reverse[i];
                 flow.attempted = true;
@@ -1299,8 +1503,31 @@ bool Tracking::trackMappoint() {
                 flow.border = !isOnBorder(flow.tracked);
                 flow.fb = ptsDistance(pts2d_reverse[i], pts2d_map[i]);
             }
-            experimentMapTracking(pts2d_map, pts2d_map_undis, &original, shadow, focus, map_audit_,
-                                  pts2d_matched, status, status_reverse, pts2d_reverse);
+            if (factorial_audit) {
+                const auto frame = capturePyramidFrame();
+                if (factorial_compare) {
+                    for (int i = 0; i < 6; ++i) {
+                        PyramidTiming replay_timing;
+                        auto replay = runPyramidFlow(i, pts2d_map, frame, replay_timing);
+                        recordPyramidFlow(i, pts2d_map, frame, replay, replay_timing, i == 0 ? &original : nullptr);
+                    }
+                } else {
+                    recordPyramidFlow(0, pts2d_map, frame, original, timing);
+                }
+            } else {
+                experimentMapTracking(pts2d_map, pts2d_map_undis, &original, shadow, focus, map_audit_,
+                                      pts2d_matched, status, status_reverse, pts2d_reverse);
+            }
+        }
+    } else if (factorial) {
+        const auto frame = capturePyramidFrame();
+        auto batch = runPyramidFlow(pyramid_group_, pts2d_map, frame, timing);
+        recordPyramidFlow(pyramid_group_, pts2d_map, frame, batch, timing);
+        for (const auto &flow : batch.flows) {
+            pts2d_matched.push_back(flow.tracked);
+            pts2d_reverse.push_back(flow.reverse);
+            status.push_back(flow.forward);
+            status_reverse.push_back(flow.backward);
         }
     } else {
         experimentMapTracking(pts2d_map, pts2d_map_undis, nullptr, false, focus, map_audit_,

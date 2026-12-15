@@ -105,6 +105,24 @@ private:
         int calls{};
         double ms{};
     };
+    struct PyramidFrame {
+        Pose current;
+        Vector3d previous_center;
+        vector<Vector3d> world;
+    };
+    struct PyramidTiming {
+        double seed{}, upload{}, forward{}, reverse{}, download{};
+    };
+    void configurePyramidFactorial(const YAML::Node &visual, const string &outputpath);
+    PyramidFrame capturePyramidFrame() const;
+    MapBatch runPyramidFlow(int group, const vector<cv::Point2f> &previous,
+                            const PyramidFrame &frame, PyramidTiming &timing);
+    void recordPyramidFlow(int group, const vector<cv::Point2f> &previous, const PyramidFrame &frame,
+                           MapBatch &batch, const PyramidTiming &timing, const MapBatch *original = nullptr);
+    int pyramid_group_{-1};
+    bool pyramid_shadow_{};
+    std::array<cv::Ptr<cv::cuda::SparsePyrLKOpticalFlow>, 6> pyramid_lk_;
+    std::ofstream pyramid_detail_, pyramid_summary_;
     struct MapGeometry {
         cv::Mat fundamental;
         const char *reason{"insufficient_matches"};

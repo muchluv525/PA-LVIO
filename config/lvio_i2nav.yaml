@@ -57,6 +57,11 @@ visual:
     map_point_tracking_shadow_all: false
     map_point_tracking_focus_windows: [] # 原始相机传感器秒，格式 [[start, end]]
     map_point_tracking_fallback_ratio: 0.8
+    # 取消下列 seed 注释可启用 A1/A3/T1/T3/N1/N3 双因素实验。
+    # map_point_factorial_seed: ins # ins / fixed_center / none
+    map_point_factorial_max_level: 1
+    map_point_factorial_shadow_all: false
+    map_point_factorial_audit: false
 
     # 内参 [fx, fy, cx, cy(, skew)]
     intrinsic: [1064.8950, 1065.2546, 801.4049, 624.6878]
