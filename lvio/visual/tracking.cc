@@ -26,6 +26,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <numeric>
+#include <stdexcept>
+#include <Eigen/LU>
+#include <opencv2/calib3d.hpp>
 #include <tbb/tbb.h>
 #include <yaml-cpp/yaml.h>
 
@@ -86,6 +91,8 @@ Tracking::Tracking(Camera::Ptr camera, VisualMap::Ptr map, VisualDrawer::Ptr dra
         cv::cuda::SparsePyrLKOpticalFlow::create(cv::Size(21, 21), 1, TRACK_MAX_ITERATION, is_initial_flow);
     optical_flow_ref_ =
         cv::cuda::SparsePyrLKOpticalFlow::create(cv::Size(21, 21), 3, TRACK_MAX_ITERATION, is_initial_flow);
+
+    configureMapTracking(config["visual"], outputpath);
 
     frame_ref_ = nullptr;
     frame_cur_ = nullptr;
@@ -740,7 +747,483 @@ MapPointType Tracking::depthAssociationPlaneFitting(PointType &point, VisualMapP
     return type;
 }
 
+namespace {
+
+bool finitePixel(const cv::Point2f &p) {
+    return std::isfinite(p.x) && std::isfinite(p.y);
+}
+
+int gridCell(const cv::Point2f &p, cv::Size size) {
+    const int x = std::clamp(static_cast<int>(p.x * 4 / size.width), 0, 3);
+    const int y = std::clamp(static_cast<int>(p.y * 4 / size.height), 0, 3);
+    return y * 4 + x;
+}
+
+int coveredCells(const vector<cv::Point2f> &points, cv::Size size) {
+    std::array<bool, 16> occupied{};
+    for (const auto &p : points) occupied[gridCell(p, size)] = true;
+    return std::count(occupied.begin(), occupied.end(), true);
+}
+
+Matrix3d so3LeftJacobian(const Vector3d &w) {
+    const double theta = w.norm();
+    const Matrix3d s = Rotation::skewSymmetric(w);
+    const double a = theta < 1e-4 ? .5 - theta * theta / 24 : (1. - std::cos(theta)) / (theta * theta);
+    const double b = theta < 1e-4 ? 1. / 6 - theta * theta / 120 : (theta - std::sin(theta)) / std::pow(theta, 3);
+    return Matrix3d::Identity() + a * s + b * s * s;
+}
+
+double sampsonPixels(const cv::Matx33d &f, cv::Point2f a, cv::Point2f b) {
+    const cv::Vec3d x(a.x, a.y, 1.), y(b.x, b.y, 1.);
+    const auto u = f * x, v = f.t() * y;
+    const double denominator = u[0]*u[0] + u[1]*u[1] + v[0]*v[0] + v[1]*v[1];
+    return denominator > 1e-18 ? std::abs(y.dot(u)) / std::sqrt(denominator) : INFINITY;
+}
+
+} // namespace
+
+void Tracking::configureMapTracking(const YAML::Node &visual, const string &outputpath) {
+    const auto mode = visual["map_point_tracking_mode"].as<int>(0);
+    map_shadow_ = visual["map_point_tracking_shadow_all"].as<bool>(false);
+    map_audit_ = visual["map_point_tracking_audit"].as<bool>(false) || map_shadow_;
+    map_fallback_ratio_ = visual["map_point_tracking_fallback_ratio"].as<double>(.8);
+    if (mode < 0 || mode > 5 || !(map_fallback_ratio_ >= 0. && map_fallback_ratio_ <= 1.) ||
+        (map_shadow_ && mode != 0))
+        throw std::invalid_argument("Invalid map-point tracking mode, fallback ratio, or shadow driver");
+    if ((mode != 0 || map_audit_) && track_aiding_source_ != AIDING_INS)
+        throw std::invalid_argument("Map-point tracking experiments require track_aiding_source: 2");
+    map_mode_ = static_cast<MapMode>(mode);
+    if (const auto windows = visual["map_point_tracking_focus_windows"]) {
+        if (!windows.IsSequence()) throw std::invalid_argument("map_point_tracking_focus_windows must be a sequence");
+        for (const auto &node : windows) {
+            if (!node.IsSequence() || node.size() != 2)
+                throw std::invalid_argument("Expected [start, end] in map_point_tracking_focus_windows");
+            const auto lo = node[0].as<double>(), hi = node[1].as<double>();
+            if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi)
+                throw std::invalid_argument("Invalid map-point tracking focus window");
+            map_focus_.push_back({lo, hi});
+        }
+    }
+    if (map_shadow_ && map_focus_.empty())
+        throw std::invalid_argument("Map-point shadow tracking requires an explicit focus window");
+    if (mode != 0 || map_shadow_) {
+        map_unseeded_ = cv::cuda::SparsePyrLKOpticalFlow::create({21, 21}, 3, TRACK_MAX_ITERATION, false);
+        map_seeded_deep_ = cv::cuda::SparsePyrLKOpticalFlow::create({21, 21}, 3, TRACK_MAX_ITERATION, true);
+    }
+    if (!map_audit_) return;
+    map_detail_.open(outputpath + "/map_point_tracking_ablation.csv");
+    map_summary_.open(outputpath + "/map_point_tracking_summary.csv");
+    if (!map_detail_ || !map_summary_) throw std::runtime_error("Cannot open map-point tracking audit files");
+    map_detail_ << "frame_id,previous_frame_id,sensor_time,previous_sensor_time,state_time,landmark_id,reference_frame_id,"
+                   "mode,origin,prediction_source,point_order,previous_x,previous_y,initial_x,initial_y,tracked_x,tracked_y,"
+                   "reverse_x,reverse_y,seed_offset,forward_status,reverse_status,border_valid,forward_backward_error,"
+                   "photometric_score,photometric_error,patch_samples,patch_texture_std,epipolar_error,geometry_inlier,"
+                   "fallback_used,selected_candidate,accepted,reject_reason,tracking_time_ms,"
+                   "world_x,world_y,world_z,ins_translation_seed_shift_px\n" << std::setprecision(17);
+    map_summary_ << "frame_id,previous_frame_id,sensor_time,previous_sensor_time,mode,origin,input,forward,reverse,fb_pass,"
+                    "outside,photo_failure,geometry_inliers,geometry_tested,geometry_status,geometry_support,accepted,rejected,"
+                    "fallback,ins,visual,constant_velocity,rotation,grid_coverage,tracking_time_ms,cuda_calls,"
+                    "optimized_older_frame,optimized_recent_frame,optimized_older_time,optimized_recent_time,"
+                    "prediction_ratio,baseline_status_differences,baseline_max_pixel_difference\n" << std::setprecision(17);
+}
+
+bool Tracking::mapTrackingInFocus() const {
+    const double t = frame_cur_->stamp() - frame_cur_->timeDelay();
+    return std::any_of(map_focus_.begin(), map_focus_.end(), [t](const auto &w) { return w[0] <= t && t <= w[1]; });
+}
+
+std::optional<Tracking::OptimizedPrediction> Tracking::predictFromOptimizedFrames() const {
+    // VisualFrame exposes no optimizer completion flag. A changed pose on a
+    // previously observed frame in the live map proves optimizer write-back.
+    std::array<VisualFrame::Ptr, 2> recent{};
+    for (const auto &[id, frame] : visual_map_->keyframes()) {
+        if (!frame->isKeyFrame() || !(frame->stamp() < frame_cur_->stamp())) continue;
+        const auto before = std::find_if(observed_ins_poses_.rbegin(), observed_ins_poses_.rend(),
+                                        [&frame](const auto &x) { return x.first == frame->id(); });
+        if (before == observed_ins_poses_.rend() || !frame->pose().R.allFinite() || !frame->pose().t.allFinite()) continue;
+        if ((frame->pose().R - before->second.R).norm() < 1e-12 &&
+            (frame->pose().t - before->second.t).norm() < 1e-12) continue;
+        if (!recent[0] || frame->stamp() > recent[0]->stamp()) {
+            recent[1] = recent[0];
+            recent[0] = frame;
+        } else if (frame->stamp() < recent[0]->stamp() && (!recent[1] || frame->stamp() > recent[1]->stamp())) {
+            recent[1] = frame;
+        }
+    }
+    if (!recent[1]) return std::nullopt;
+    const double new_time = recent[0]->stamp(), old_time = recent[1]->stamp();
+    const double dt = new_time - old_time, ahead = frame_cur_->stamp() - new_time;
+    if (!(dt > 1e-6 && std::isfinite(ahead))) return std::nullopt;
+    const double ratio = ahead / dt;
+    const auto &old = recent[1]->pose(), &last = recent[0]->pose();
+    const Quaterniond a = Quaterniond(old.R).normalized(), b = Quaterniond(last.R).normalized();
+    const Eigen::AngleAxisd relative((a.conjugate() * b).normalized());
+    const Vector3d w = relative.angle() * relative.axis();
+    const Vector3d tangent = so3LeftJacobian(w).fullPivLu().solve(a.conjugate() * (last.t - old.t));
+    const Vector3d step = ratio * w;
+    const Quaterniond predicted = (b * Quaterniond(Eigen::AngleAxisd(ratio * relative.angle(), relative.axis()))).normalized();
+    Pose pose{predicted.toRotationMatrix(), last.t + b * (so3LeftJacobian(step) * (ratio * tangent))};
+    if (!pose.R.allFinite() || !pose.t.allFinite()) return std::nullopt;
+    return OptimizedPrediction{pose, old_time, new_time, ratio, recent[1]->id(), recent[0]->id()};
+}
+
+Tracking::MapBatch Tracking::runMapFlow(Seed seed, const vector<cv::Point2f> &previous,
+                                        const vector<cv::Point2f> &rectified, const vector<size_t> &indices,
+                                        const std::optional<OptimizedPrediction> &prediction) {
+    TimeCost clock;
+    MapBatch out;
+    out.flows.resize(previous.size());
+    vector<cv::Point2f> input, initial;
+    vector<size_t> active;
+    Matrix3d rotation;
+    if (seed == Seed::Rotation) rotation = frame_cur_->pose().R.transpose() * frame_pre_->pose().R;
+    for (auto i : indices) {
+        auto &flow = out.flows[i];
+        cv::Point2f pixel = previous[i];
+        if (seed == Seed::Ins) {
+            pixel = camera_->world2pixel(mappoint_matched_[i]->pos(), frame_cur_->pose());
+        } else if (seed == Seed::ConstantVelocity || seed == Seed::Rotation) {
+            if (seed == Seed::ConstantVelocity && !prediction) {
+                flow.failure = "missing_optimized_history";
+                continue;
+            }
+            const Vector3d ray = seed == Seed::Rotation
+                                    ? Vector3d(rotation * camera_->pixel2cam(rectified[i]))
+                                    : camera_->world2cam(mappoint_matched_[i]->pos(), prediction->pose);
+            if (!(ray.allFinite() && ray.z() > 1e-6)) {
+                flow.failure = "invalid_projection";
+                continue;
+            }
+            pixel = camera_->cam2pixel(ray);
+        }
+        if (seed != Seed::Visual) camera_->distortPoint(pixel);
+        flow.initial = pixel;
+        if (seed != Seed::Ins && !finitePixel(pixel)) {
+            flow.failure = "invalid_projection";
+            continue;
+        }
+        active.push_back(i);
+        input.push_back(previous[i]);
+        initial.push_back(pixel);
+    }
+    if (active.empty()) return out;
+    auto lk = seed == Seed::Ins ? optical_flow_map_ :
+              seed == Seed::Visual ? map_unseeded_ : map_seeded_deep_;
+    cv::cuda::GpuMat source(input), matched(initial), forward, backward, reverse;
+    lk->calc(image_pre_gpu_, image_cur_gpu_, source, matched, forward);
+    if (seed != Seed::Visual) reverse = source;
+    lk->calc(image_cur_gpu_, image_pre_gpu_, matched, reverse, backward);
+    vector<cv::Point2f> target, returned;
+    vector<uint8_t> fwd, rev;
+    matched.download(target);
+    reverse.download(returned);
+    forward.download(fwd);
+    backward.download(rev);
+    for (size_t j = 0; j < active.size(); ++j) {
+        auto &v = out.flows[active[j]];
+        v.attempted = true;
+        v.tracked = target[j];
+        v.reverse = returned[j];
+        v.forward = fwd[j];
+        v.backward = rev[j];
+        v.border = !isOnBorder(v.tracked) && (seed == Seed::Ins || finitePixel(v.tracked));
+        v.fb = ptsDistance(input[j], returned[j]);
+    }
+    out.calls = 2;
+    out.ms = clock.costInMillisecond();
+    return out;
+}
+
+void Tracking::evaluateMapPatches(MapBatch &batch, const vector<cv::Point2f> &previous) const {
+    const auto &first = frame_pre_->image(), &second = frame_cur_->image();
+    constexpr int size = 9, radius = size / 2 + 1;
+    const auto valid = [radius](cv::Point2f p, const cv::Mat &image) {
+        return p.x >= radius && p.y >= radius && p.x < image.cols - radius && p.y < image.rows - radius;
+    };
+    cv::Mat a, b;
+    for (size_t i = 0; i < batch.flows.size(); ++i) {
+        auto &f = batch.flows[i];
+        if (!f.forward || !valid(previous[i],first) || !valid(f.tracked,second)) continue;
+        cv::getRectSubPix(first,{size,size},previous[i],a,CV_32F);
+        cv::getRectSubPix(second,{size,size},f.tracked,b,CV_32F);
+        const float *x = a.ptr<float>(), *y = b.ptr<float>();
+        double sx{},sy{},xx{},yy{},xy{},l1{};
+        for (int j = 0; j < size*size; ++j) {
+            sx+=x[j]; sy+=y[j]; xx+=x[j]*x[j]; yy+=y[j]*y[j]; xy+=x[j]*y[j];
+        }
+        f.samples = size*size;
+        f.texture = std::sqrt(std::max(0., xx/f.samples - std::pow(sx/f.samples,2)));
+        const double norm = std::sqrt(std::max(0.,xx-sx*sx/f.samples)*std::max(0.,yy-sy*sy/f.samples));
+        f.zncc = norm > 1e-8 ? std::clamp((xy-sx*sy/f.samples)/norm, -1., 1.) : -1.;
+        const double bias = (sx-sy)/f.samples;
+        for (int j = 0; j < f.samples; ++j) l1 += std::abs(x[j]-y[j]-bias);
+        f.photo = l1/(255*f.samples);
+    }
+}
+
+Tracking::MapGeometry Tracking::scoreMapGeometry(std::array<MapBatch, 4> &batches,
+                                                 const vector<cv::Point2f> &previous, const vector<int> &eligible) {
+    MapGeometry model;
+    if (eligible.empty()) return model;
+    vector<cv::Point2f> a,b;
+    for (size_t i = 0; i < previous.size(); ++i) {
+        const MapFlow *best = nullptr;
+        for (int k : eligible) {
+            const auto &v = batches[k].flows[i];
+            if (v.flowValid() && v.patchValid() && (!best || v.score() < best->score())) best = &v;
+        }
+        if (best) {
+            a.push_back(previous[i]);
+            b.push_back(best->tracked);
+        }
+    }
+    model.support = a.size();
+    if (a.size() < 20) return model;
+    if (coveredCells(a,camera_->size()) < 6 || coveredCells(b,camera_->size()) < 6) {
+        model.reason = "limited_coverage";
+        return model;
+    }
+    camera_->undistortPoints(a);
+    camera_->undistortPoints(b);
+    vector<uint8_t> fm_mask, homography_mask;
+    const cv::Mat f = cv::findFundamentalMat(a,b,cv::FM_RANSAC,1.5,.99,500,fm_mask);
+    const int inliers = std::count(fm_mask.begin(),fm_mask.end(),1);
+    if (f.rows != 3 || f.cols != 3 || !cv::checkRange(f) || inliers < 16 || inliers < .65*a.size()) {
+        model.reason = "weak_fundamental";
+        return model;
+    }
+    vector<cv::Point2f> fa, fb;
+    for (size_t i = 0; i < a.size(); ++i) if (fm_mask[i]) {
+        fa.push_back(a[i]);
+        fb.push_back(b[i]);
+    }
+    if (coveredCells(fa,camera_->size()) < 6 || coveredCells(fb,camera_->size()) < 6) {
+        model.reason = "limited_inlier_coverage";
+        return model;
+    }
+    cv::findHomography(fa,fb,cv::RANSAC,2.,homography_mask,300,.99);
+    if (std::count(homography_mask.begin(),homography_mask.end(),1) >= .85*inliers) {
+        model.reason = "homography_dominant";
+        return model;
+    }
+    model.reason = "usable";
+    model.fundamental = f;
+    const cv::Matx33d ff = f;
+    auto corrected = previous;
+    camera_->undistortPoints(corrected);
+    for (int k : eligible) {
+        auto &flows = batches[k].flows;
+        vector<cv::Point2f> points;
+        vector<size_t> ids;
+        for (size_t i = 0; i < flows.size(); ++i) if (flows[i].flowValid() && finitePixel(flows[i].tracked)) {
+            points.push_back(flows[i].tracked);
+            ids.push_back(i);
+        }
+        if (!points.empty()) camera_->undistortPoints(points);
+        for (size_t j = 0; j < ids.size(); ++j) {
+            auto &v = flows[ids[j]];
+            v.epipolar = sampsonPixels(ff,corrected[ids[j]],points[j]);
+            v.geometry = v.epipolar <= 2.;
+        }
+    }
+    return model;
+}
+
+void Tracking::experimentMapTracking(const vector<cv::Point2f> &previous, const vector<cv::Point2f> &rectified,
+                                     const MapBatch *original, bool shadow, bool detail, bool audit,
+                                     vector<cv::Point2f> &matched, vector<uint8_t> &status, vector<uint8_t> &reverse_status,
+                                     vector<cv::Point2f> &reverse) {
+    const size_t n = previous.size();
+    const auto mode = map_mode_;
+    const std::array<const char *,4> source{"ins_pose","unseeded","optimized_constant_velocity","rotation_only"};
+    vector<size_t> all(n);
+    std::iota(all.begin(),all.end(),0);
+    const auto prediction = shadow || mode == MapMode::ConstantVelocity || mode == MapMode::Multi
+                                ? predictFromOptimizedFrames() : std::nullopt;
+    std::array<MapBatch,4> batches;
+    for (auto &v : batches) v.flows.resize(n);
+    if (original) batches[0] = *original;
+    else if (mode == MapMode::Fallback || mode == MapMode::Multi)
+        batches[0] = runMapFlow(Seed::Ins,previous,rectified,all,prediction);
+    if (shadow || mode == MapMode::Visual || mode == MapMode::Multi ||
+        (mode == MapMode::ConstantVelocity && !prediction))
+        batches[1] = runMapFlow(Seed::Visual,previous,rectified,all,prediction);
+    if (shadow || mode == MapMode::ConstantVelocity || mode == MapMode::Multi)
+        batches[2] = runMapFlow(Seed::ConstantVelocity,previous,rectified,all,prediction);
+    if (shadow || mode == MapMode::Rotation || mode == MapMode::Multi)
+        batches[3] = runMapFlow(Seed::Rotation,previous,rectified,all,prediction);
+
+    const auto acceptable = [](const MapFlow &f) { return f.flowValid() && f.patchValid(); };
+    const auto markQuality = [&](MapBatch &v, bool include_time) {
+        TimeCost elapsed;
+        evaluateMapPatches(v,previous);
+        if (include_time) v.ms += elapsed.costInMillisecond();
+    };
+    if (audit || mode == MapMode::Fallback || mode == MapMode::Multi)
+        for (size_t j = 0; j < batches.size(); ++j)
+            markQuality(batches[j], !original || j != 0);
+    int mismatch = 0;
+    double max_difference = 0.;
+    if (shadow && original) {
+        const auto again = runMapFlow(Seed::Ins,previous,rectified,all,prediction);
+        for (size_t i = 0; i < n; ++i) {
+            const auto &a = original->flows[i], &b = again.flows[i];
+            mismatch += a.forward != b.forward || a.backward != b.backward || a.flowValid() != b.flowValid();
+            max_difference = std::max(max_difference,a.forward && b.forward ? cv::norm(a.tracked-b.tracked) : 0.);
+            max_difference = std::max(max_difference,a.backward && b.backward ? cv::norm(a.reverse-b.reverse) : 0.);
+            max_difference = std::max(max_difference,finitePixel(a.initial) && finitePixel(b.initial)
+                                                      ? cv::norm(a.initial-b.initial) : 0.);
+        }
+    }
+    const double t = frame_cur_->stamp() - frame_cur_->timeDelay();
+    const double pre_t = frame_pre_->stamp() - frame_pre_->timeDelay();
+    const auto emit = [&](MapMode group, std::array<MapBatch,4> &runs, const vector<int> &active,
+                          const MapGeometry &geometry, int calls, double elapsed, const vector<int> &selected) {
+        if (!audit) return;
+        const char label = static_cast<char>('A'+static_cast<int>(group));
+        const char *origin = shadow && group != MapMode::Ins ? "shadow_cuda" : "adopted_cuda";
+        int fwd{},rev{},fb{},outside{},bad_photo{},geom{},tested{},accepted{},fallback{};
+        std::array<int,4> count{};
+        vector<cv::Point2f> visible;
+        for (size_t i = 0; i < n; ++i) {
+            const int chosen=selected[i], representative=chosen<0 ? active.front() : chosen;
+            const auto &r=runs[representative].flows[i];
+            fwd+=r.forward; rev+=r.backward; fb+=r.forward && r.backward && r.fb<.5;
+            outside+=r.attempted && r.forward && !r.border;
+            bad_photo+=r.flowValid() && !r.patchValid();
+            geom+=r.geometry==1; tested+=r.geometry>=0;
+            if (chosen>=0) { ++accepted; ++count[chosen]; visible.push_back(r.tracked); }
+            const bool used=(group==MapMode::Fallback && chosen==1) ||
+                            (group==MapMode::ConstantVelocity && chosen==1);
+            fallback+=used;
+            if (!detail) continue;
+            const auto world=mappoint_matched_[i]->pos();
+            double translation_shift=NAN;
+            if (group==MapMode::Ins) {
+                Pose fixed_center{frame_cur_->pose().R,frame_pre_->pose().t};
+                const auto p=camera_->world2cam(world,fixed_center);
+                if (p.allFinite() && p.z()>1e-6 && finitePixel(r.initial)) {
+                    auto pixel=camera_->cam2pixel(p);
+                    camera_->distortPoint(pixel);
+                    if (finitePixel(pixel)) translation_shift=cv::norm(r.initial-pixel);
+                }
+            }
+            for (int k : active) {
+                const auto &v=runs[k].flows[i];
+                const char *reason=chosen==k ? "accepted" : !v.attempted ? v.failure :
+                    !v.forward ? "forward" : !v.backward ? "reverse" : !v.border ? "border" :
+                    !(v.fb<.5) ? "forward_backward" : !v.patchValid() ? "photometric" :
+                    v.geometry==0 ? "epipolar" : "other_candidate";
+                const auto ref=mappoint_matched_[i]->referenceFrame();
+                map_detail_ << frame_cur_->id() << ',' << frame_pre_->id() << ',' << t << ',' << pre_t << ','
+                            << frame_cur_->stamp() << ',' << mappoint_matched_[i]->id() << ',';
+                if (ref) map_detail_ << ref->id();
+                map_detail_ << ',' << label << ',' << origin << ',' << source[k] << ',' << i << ','
+                            << previous[i].x << ',' << previous[i].y << ',' << v.initial.x << ',' << v.initial.y << ','
+                            << v.tracked.x << ',' << v.tracked.y << ',' << v.reverse.x << ',' << v.reverse.y << ','
+                            << (v.forward ? cv::norm(v.tracked-v.initial) : NAN) << ','
+                            << v.forward << ',' << v.backward << ',' << v.border << ',' << v.fb << ','
+                            << v.zncc << ',' << v.photo << ',' << v.samples << ',' << v.texture << ',' << v.epipolar << ','
+                            << v.geometry << ',' << used << ',' << (chosen < 0 ? "" : source[chosen]) << ','
+                            << (chosen==k) << ',' << reason << ',' << runs[k].ms << ','
+                            << world.x() << ',' << world.y() << ',' << world.z() << ',' << translation_shift << '\n';
+            }
+        }
+        map_summary_ << frame_cur_->id() << ',' << frame_pre_->id() << ',' << t << ',' << pre_t << ','
+                     << label << ',' << origin << ',' << n << ',' << fwd << ',' << rev << ',' << fb << ','
+                     << outside << ',' << bad_photo << ',' << geom << ',' << tested << ',' << geometry.reason << ','
+                     << geometry.support << ',' << accepted << ',' << (n-accepted) << ',' << fallback << ','
+                     << count[0] << ',' << count[1] << ',' << count[2] << ',' << count[3] << ','
+                     << coveredCells(visible,camera_->size())/16. << ',' << elapsed << ',' << calls << ',';
+        if (prediction && (group==MapMode::ConstantVelocity || group==MapMode::Multi)) {
+            map_summary_ << prediction->older_id << ',' << prediction->recent_id << ',' << prediction->older_time << ','
+                         << prediction->recent_time << ',' << prediction->ratio;
+        } else map_summary_ << ",,,,";
+        map_summary_ << ',';
+        if (shadow && group==MapMode::Ins) map_summary_ << mismatch << ',' << max_difference;
+        else map_summary_ << ',';
+        map_summary_ << '\n';
+    };
+    const auto adopt = [&](const std::array<MapBatch,4> &runs, const vector<int> &selected) {
+        if (original || n==0) return;
+        status.assign(n,0);
+        reverse_status.assign(n,0);
+        matched = previous;
+        reverse = previous;
+        for (size_t i=0;i<n;++i) if (selected[i]>=0) {
+            const auto &f=runs[selected[i]].flows[i];
+            matched[i]=f.tracked;
+            reverse[i]=f.reverse;
+            status[i]=f.forward;
+            reverse_status[i]=f.backward;
+        }
+    };
+    auto model = MapGeometry{};
+    if (shadow || mode == MapMode::Multi) {
+        TimeCost geometry_time;
+        model = scoreMapGeometry(batches,previous,{0,1,2,3});
+        const double geometry_ms = geometry_time.costInMillisecond();
+        vector<int> chosen(n,-1);
+        for (size_t i=0;i<n;++i) {
+            // Test unseeded first for ties; the score never references prediction distance.
+            for (int k : {1,3,2,0}) {
+                const auto &f=batches[k].flows[i];
+                if (!acceptable(f) || f.geometry==0) continue;
+                if (chosen[i]<0 || f.score()<batches[chosen[i]].flows[i].score()) chosen[i]=k;
+            }
+        }
+        const double ms=std::accumulate(batches.begin(),batches.end(),geometry_ms,
+                                        [](double a,const auto &b){return a+b.ms;});
+        const int calls=std::accumulate(batches.begin(),batches.end(),0,[](int a,const auto &b){return a+b.calls;});
+        emit(MapMode::Multi,batches,{0,1,2,3},model,calls,ms,chosen);
+        if (mode==MapMode::Multi) adopt(batches,chosen);
+    }
+    if (shadow || mode == MapMode::Fallback) {
+        const auto valid=std::count_if(batches[0].flows.begin(),batches[0].flows.end(),acceptable);
+        const bool rerun_all=valid < map_fallback_ratio_*n;
+        vector<size_t> retry;
+        for (size_t i=0;i<n;++i) if (rerun_all || !acceptable(batches[0].flows[i])) retry.push_back(i);
+        std::array<MapBatch,4> pair;
+        pair[0]=batches[0];
+        for (auto &v:pair[0].flows) { v.geometry=-1; v.epipolar=NAN; }
+        pair[1]=runMapFlow(Seed::Visual,previous,rectified,retry,prediction);
+        markQuality(pair[1],true);
+        TimeCost geometry_time;
+        const auto geom=scoreMapGeometry(pair,previous,{0,1});
+        vector<int> chosen(n,-1);
+        for (size_t i=0;i<n;++i) {
+            const auto &a=pair[0].flows[i], &b=pair[1].flows[i];
+            if (acceptable(a) && a.geometry!=0) chosen[i]=0;
+            if (acceptable(b) && b.geometry!=0 && (chosen[i]<0 || b.score()+.04<a.score())) chosen[i]=1;
+        }
+        emit(MapMode::Fallback,pair,{0,1},geom,pair[0].calls+pair[1].calls,
+             pair[0].ms+pair[1].ms+geometry_time.costInMillisecond(),chosen);
+        if (mode==MapMode::Fallback) adopt(pair,chosen);
+    }
+    for (int k=0;k<4;++k) if (shadow || static_cast<int>(mode)==k) {
+        const auto group=static_cast<MapMode>(k);
+        const int active=k==2 && !prediction ? 1 : k;
+        vector<int> chosen(n,-1);
+        for (size_t i=0;i<n;++i) if (batches[active].flows[i].flowValid()) chosen[i]=active;
+        auto geometry=model;
+        if (!shadow && audit) geometry=scoreMapGeometry(batches,previous,{active});
+        emit(group,batches,active==k ? vector<int>{k}:vector<int>{k,active},geometry,
+             batches[active].calls,batches[active].ms,chosen);
+        if (!shadow) adopt(batches,chosen);
+    }
+}
+
+
+
 bool Tracking::trackMappoint() {
+
+    const bool baseline = map_mode_ == MapMode::Ins;
+    const bool focus = (map_audit_ || map_shadow_) && mapTrackingInFocus();
+    const bool shadow = map_shadow_ && focus;
+    if (map_shadow_ || map_mode_ == MapMode::ConstantVelocity || map_mode_ == MapMode::Multi) {
+        observed_ins_poses_.emplace_back(frame_cur_->id(), frame_cur_->pose());
+        if (observed_ins_poses_.size() > 128) observed_ins_poses_.pop_front();
+    }
 
     // 上一帧中的路标点
     mappoint_matched_.clear();
@@ -756,6 +1239,7 @@ bool Tracking::trackMappoint() {
             pts2d_map.push_back(feature.second->distortedKeyPoint());
             mappoint_type.push_back(mappoint->mapPointType());
 
+            if (!baseline) continue;
             if (track_aiding_source_ == AIDING_VEL) {
                 const auto &feat = feature.second;
                 const Vector2d velocity = feat->velocityInPixel().head<2>();
@@ -767,28 +1251,61 @@ bool Tracking::trackMappoint() {
             }
         }
     }
-    if (pts2d_matched.empty()) {
+    if (pts2d_map.empty()) {
+        if (map_audit_) {
+            vector<uint8_t> empty_status;
+            vector<cv::Point2f> empty_pixels;
+            experimentMapTracking(pts2d_map, pts2d_map_undis, nullptr, shadow, focus, true,
+                                  pts2d_matched, empty_status, empty_status, empty_pixels);
+        }
         LOGE << "No feature with mappoint in previous frame";
         return false;
     }
 
-    // 预测的特征点像素坐标添加畸变, 用于跟踪
-    camera_->distortPoints(pts2d_matched);
-
     vector<uint8_t> status, status_reverse;
-    vector<float> error;
-    vector<cv::Point2f> pts2d_reverse = pts2d_map;
+    vector<cv::Point2f> pts2d_reverse;
+    if (baseline) {
+        // 预测的特征点像素坐标添加畸变, 用于跟踪
+        camera_->distortPoints(pts2d_matched);
+        vector<cv::Point2f> initial;
+        if (map_audit_ || shadow) initial = pts2d_matched;
+        std::optional<TimeCost> baseline_time;
+        if (map_audit_ || shadow) baseline_time.emplace();
 
-    cv::cuda::GpuMat pts2d_reverse_gpu(pts2d_reverse), pts2d_matched_gpu(pts2d_matched);
+        pts2d_reverse = pts2d_map;
+        cv::cuda::GpuMat pts2d_reverse_gpu(pts2d_reverse), pts2d_matched_gpu(pts2d_matched);
     cv::cuda::GpuMat status_gpu, status_reverse_gpu;
 
-    optical_flow_map_->calc(image_pre_gpu_, image_cur_gpu_, pts2d_reverse_gpu, pts2d_matched_gpu, status_gpu);
-    optical_flow_map_->calc(image_cur_gpu_, image_pre_gpu_, pts2d_matched_gpu, pts2d_reverse_gpu, status_reverse_gpu);
+        optical_flow_map_->calc(image_pre_gpu_, image_cur_gpu_, pts2d_reverse_gpu, pts2d_matched_gpu, status_gpu);
+        optical_flow_map_->calc(image_cur_gpu_, image_pre_gpu_, pts2d_matched_gpu, pts2d_reverse_gpu, status_reverse_gpu);
 
-    pts2d_reverse_gpu.download(pts2d_reverse);
-    pts2d_matched_gpu.download(pts2d_matched);
-    status_gpu.download(status);
-    status_reverse_gpu.download(status_reverse);
+        pts2d_reverse_gpu.download(pts2d_reverse);
+        pts2d_matched_gpu.download(pts2d_matched);
+        status_gpu.download(status);
+        status_reverse_gpu.download(status_reverse);
+        if (baseline_time) {
+            MapBatch original;
+            original.calls = 2;
+            original.ms = baseline_time->costInMillisecond();
+            original.flows.resize(initial.size());
+            for (size_t i = 0; i < initial.size(); ++i) {
+                auto &flow = original.flows[i];
+                flow.initial = initial[i];
+                flow.tracked = pts2d_matched[i];
+                flow.reverse = pts2d_reverse[i];
+                flow.attempted = true;
+                flow.forward = status[i];
+                flow.backward = status_reverse[i];
+                flow.border = !isOnBorder(flow.tracked);
+                flow.fb = ptsDistance(pts2d_reverse[i], pts2d_map[i]);
+            }
+            experimentMapTracking(pts2d_map, pts2d_map_undis, &original, shadow, focus, map_audit_,
+                                  pts2d_matched, status, status_reverse, pts2d_reverse);
+        }
+    } else {
+        experimentMapTracking(pts2d_map, pts2d_map_undis, nullptr, false, focus, map_audit_,
+                              pts2d_matched, status, status_reverse, pts2d_reverse);
+    }
 
     // // 正向光流
     // cv::calcOpticalFlowPyrLK(frame_pre_->image(), frame_cur_->image(), pts2d_map, pts2d_matched, status, error,

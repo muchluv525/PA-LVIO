@@ -51,6 +51,12 @@ visual:
 
     track_max_features: 200 # 最大提取特征数量
     track_aiding_source: 2 # 无辅助: 0; 像素速度先验辅助: 1; INS先验辅助: 2
+    # A–F: INS, 无初值LK, 优化位姿恒速, 旋转, INS回退, 多假设。
+    map_point_tracking_mode: 0
+    map_point_tracking_audit: false
+    map_point_tracking_shadow_all: false
+    map_point_tracking_focus_windows: [] # 原始相机传感器秒，格式 [[start, end]]
+    map_point_tracking_fallback_ratio: 0.8
 
     # 内参 [fx, fy, cx, cy(, skew)]
     intrinsic: [1064.8950, 1065.2546, 801.4049, 624.6878]

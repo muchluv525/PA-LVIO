@@ -29,11 +29,18 @@
 #include "visual/visual_map.h"
 #include "visual/visual_mappoint.h"
 
+#include <array>
+#include <deque>
+#include <fstream>
+#include <optional>
+
 #include <opencv2/core/cuda.hpp>
 #include <opencv2/cudaimgproc.hpp>
 #include <opencv2/cudafeatures2d.hpp>
 #include <opencv2/cudaoptflow.hpp>
 #include <pcl/kdtree/kdtree_flann.h>
+
+namespace YAML { class Node; }
 
 namespace visual {
 
@@ -81,6 +88,52 @@ private:
     bool audit_history_{false};
     std::vector<VisualFeature::FlowAudit> reference_flow_audit_;
     bool trackMappoint();
+    enum class MapMode { Ins, Visual, ConstantVelocity, Rotation, Fallback, Multi };
+    enum class Seed { Ins, Visual, ConstantVelocity, Rotation };
+    struct MapFlow {
+        cv::Point2f initial{NAN, NAN}, tracked{NAN, NAN}, reverse{NAN, NAN};
+        bool attempted{}, forward{}, backward{}, border{};
+        double fb{NAN}, zncc{NAN}, photo{NAN}, texture{NAN}, epipolar{NAN};
+        int samples{}, geometry{-1};
+        const char *failure{"not_run"};
+        bool flowValid() const { return forward && backward && border && fb < .5; }
+        bool patchValid() const { return samples > 0 && zncc >= .65; }
+        double score() const { return fb + (1. - zncc) + .2 * photo; }
+    };
+    struct MapBatch {
+        vector<MapFlow> flows;
+        int calls{};
+        double ms{};
+    };
+    struct MapGeometry {
+        cv::Mat fundamental;
+        const char *reason{"insufficient_matches"};
+        int support{};
+    };
+    struct OptimizedPrediction {
+        Pose pose;
+        double older_time{}, recent_time{}, ratio{};
+        ulong older_id{}, recent_id{};
+    };
+    void configureMapTracking(const YAML::Node &visual, const string &outputpath);
+    std::optional<OptimizedPrediction> predictFromOptimizedFrames() const;
+    MapBatch runMapFlow(Seed seed, const vector<cv::Point2f> &previous, const vector<cv::Point2f> &rectified,
+                        const vector<size_t> &indices, const std::optional<OptimizedPrediction> &prediction);
+    void evaluateMapPatches(MapBatch &batch, const vector<cv::Point2f> &previous) const;
+    MapGeometry scoreMapGeometry(std::array<MapBatch, 4> &batches, const vector<cv::Point2f> &previous,
+                                 const vector<int> &eligible);
+    void experimentMapTracking(const vector<cv::Point2f> &previous, const vector<cv::Point2f> &rectified,
+                               const MapBatch *original, bool shadow, bool detail, bool audit,
+                               vector<cv::Point2f> &matched, vector<uint8_t> &status, vector<uint8_t> &reverse_status,
+                               vector<cv::Point2f> &reverse);
+    bool mapTrackingInFocus() const;
+    MapMode map_mode_{MapMode::Ins};
+    bool map_shadow_{}, map_audit_{};
+    double map_fallback_ratio_{.8};
+    vector<std::array<double, 2>> map_focus_;
+    std::ofstream map_detail_, map_summary_;
+    std::deque<std::pair<ulong, Pose>> observed_ins_poses_;
+    cv::Ptr<cv::cuda::SparsePyrLKOpticalFlow> map_unseeded_, map_seeded_deep_;
     void showTracking();
 
     void featuresDetection(bool ismask);
