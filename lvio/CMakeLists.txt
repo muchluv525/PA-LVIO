@@ -13,6 +13,7 @@ file(GLOB_RECURSE LVIO_SOURCE
     diagnostics/runtime_diagnostics.cc
     diagnostics/backend_codec.cc
     diagnostics/backend_snapshot.cc
+    diagnostics/backend_msc.cc
     diagnostics/backend_review.cc
     initial/alignment.cc
     initial/lidar_motion.cc

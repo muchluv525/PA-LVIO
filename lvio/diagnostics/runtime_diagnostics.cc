@@ -196,7 +196,7 @@ Logger::Logger(const YAML::Node &config, const std::string &output)
     std::filesystem::create_directories(dir);
     if (config["backend_review"].as<bool>(false)) {
         if (focus_.empty()) throw std::invalid_argument("backend_review requires focus_sensor_windows");
-        backend_ = std::make_shared<backend_diag::Review>(dir);
+        backend_ = std::make_shared<backend_diag::Review>(dir, config["observation_history"].as<bool>(false));
     }
     open(initialization_, dir, "initialization.csv", "mode,accepted,stage,imu_samples,landmarks");
     open(attempts_, dir, "initialization_attempts.csv", "window_start_s,window_end_s,frames,features,flow_links,imu_samples,landmarks,excitation,rank,condition,baseline_m,imu_rms,visual_rms_px,stage,ready,reason,wall_ms,cpu_ms");

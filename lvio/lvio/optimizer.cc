@@ -701,6 +701,18 @@ void Optimizer::updateParametersFromOptimizer(const deque<double> &timelist, con
             auto pc         = depth * camera_->pixel2cam(mappoint->referenceKeypoint());
             mappoint->pos() = camera_->cam2world(pc, mappoint->referenceFrame()->pose());
             mappoint->updateDepth(depth);
+            if (runtime_diagnostics_ && runtime_diagnostics_->backend() &&
+                runtime_diagnostics_->backend()->observationHistory()) {
+                auto &audit = mappoint->depthAudit();
+                audit.updated = timelist.back();
+                if (is_use_lidar_depth_ && mappoint->mapPointType() == visual::MAPPOINT_DEPTH_ASSOCIATED) {
+                    audit.last_update = "depth_only_solve";
+                    ++audit.solver_updates;
+                } else {
+                    audit.last_update = "triangulation";
+                    ++audit.triangulations;
+                }
+            }
         }
     }
 
@@ -1286,6 +1298,7 @@ bool Optimizer::retainLandmarkForTracking(const visual::VisualMapPoint::Ptr &map
 }
 
 void Optimizer::addVisualParameters(ceres::Problem &problem) {
+    const auto *backend = runtime_diagnostics_ ? runtime_diagnostics_->backend() : nullptr;
     if (visual_map_->keyframes().size() < 2) {
         return;
     }
@@ -1353,6 +1366,19 @@ void Optimizer::addVisualParameters(ceres::Problem &problem) {
                 double delta = fabs(depth - mappoint->lidarDepth());
                 double delta_std =
                     sqrt(depth_std * depth_std + VISUAL_LANDMARK_LIDAR_DEPTH_STD * VISUAL_LANDMARK_LIDAR_DEPTH_STD);
+                if (backend && backend->observationHistory()) {
+                    auto &audit = mappoint->depthAudit();
+                    audit.geometry = depth;
+                    audit.geometry_sigma = depth_std;
+                    audit.gate_time = visual_map_->latestKeyFrame()->stamp();
+                    audit.gate_z = delta / delta_std;
+                    audit.gate_accepted = !(delta > 3.0 * delta_std);
+                    if (!audit.gate_accepted) {
+                        audit.updated = audit.gate_time;
+                        audit.last_update = "triangulation_after_depth_gate";
+                        ++audit.triangulations;
+                    }
+                }
                 if (delta > 3.0 * delta_std) {
                     mappoint->mapPointType() = visual::MAPPOINT_TRIANGULATED;
                     mappoint->updateDepth(depth);
@@ -1435,6 +1461,58 @@ void Optimizer::addDepthMappointMscFactors(ceres::Problem &problem, bool isuseke
         // 需要保存的信息
         int num_frames = 1;
         std::vector<std::uint64_t> diagnostic_observations;
+        YAML::Node observation_audit;
+        auto auditFeature = [&](const visual::VisualFeature::Ptr &feature, const visual::VisualFrame::Ptr &frame,
+                                int state_index, bool reference) {
+            YAML::Node row;
+            row["frame_id"] = frame->id();
+            row["state_id"] = statedatalist[state_index].stable_id;
+            row["time"] = frame->stamp();
+            row["feature_key"] = std::to_string(frame->id()) + '/' + std::to_string(mappoint->id());
+            row["reference"] = reference;
+            row["type"] = static_cast<int>(feature->featureType());
+            row["outlier"] = feature->isOutlier();
+            const auto pixel = feature->keyPoint(), distorted = feature->distortedKeyPoint();
+            const auto normalized = camera_->pixel2cam(pixel);
+            const auto velocity = feature->velocityInPixel();
+            row["rectified_pixel"] = std::vector<double>{pixel.x, pixel.y};
+            row["distorted_pixel"] = std::vector<double>{distorted.x, distorted.y};
+            row["normalized"] = std::vector<double>{normalized.x(), normalized.y(), normalized.z()};
+            row["velocity_normalized_s"] = std::vector<double>{velocity.x(), velocity.y()};
+            row["observation_interval_s"] = frame->stamp() - ref_frame->stamp();
+            const Vector3d a = ref_frame->pose().R * ref_frame_pc.normalized();
+            const Vector3d b = frame->pose().R * normalized.normalized();
+            row["parallax_rad"] = std::atan2(a.cross(b).norm(), a.dot(b));
+            const auto &flow = feature->flowAudit();
+            row["flow_forward"] = flow.forward;
+            row["flow_reverse"] = flow.backward;
+            row["flow_fb_px"] = flow.fb_px;
+            row["flow_source_time"] = flow.source_time;
+            row["flow_target_time"] = flow.target_time;
+            observation_audit["observations"].push_back(row);
+        };
+        const bool history = backend && backend->observationHistory();
+        if (history) {
+            const auto &depth = mappoint->depthAudit();
+            observation_audit["map_point_type"] = static_cast<int>(mappoint->mapPointType());
+            observation_audit["outside_tracking_graph"] = mappoint->isTrackingOnly();
+            observation_audit["is_outlier"] = mappoint->isOutlier();
+            observation_audit["created_time"] = depth.created;
+            observation_audit["track_duration_s"] = statedatalist.back().time - depth.created;
+            observation_audit["optimization_count"] = mappoint->optimizedTimes();
+            observation_audit["initial_depth_source"] = depth.initial_source;
+            observation_audit["depth_last_update_source"] = depth.last_update;
+            observation_audit["depth_last_update_time"] = depth.updated;
+            observation_audit["lidar_associations"] = depth.lidar_associations;
+            observation_audit["triangulation_updates"] = depth.triangulations;
+            observation_audit["depth_solver_updates"] = depth.solver_updates;
+            observation_audit["visual_geometry_depth"] = depth.geometry;
+            observation_audit["visual_geometry_sigma"] = depth.geometry_sigma;
+            observation_audit["gate_time"] = depth.gate_time;
+            observation_audit["gate_z"] = depth.gate_z;
+            observation_audit["passes_3sigma"] = depth.gate_accepted;
+            auditFeature(ref_feature, ref_frame, ref_frame_index, true);
+        }
 
         vector<double *> msc_factor_paras;
         msc_factor_paras.push_back(statedatalist[ref_frame_index].pose);
@@ -1467,6 +1545,7 @@ void Optimizer::addDepthMappointMscFactors(ceres::Problem &problem, bool isuseke
             msc_factor_paras.push_back(statedatalist[obs_frame_index].pose);
             msc_factor_paras.push_back(&obs_frame->timeDelayEst());
             if (backend) diagnostic_observations.push_back(obs_frame->id());
+            if (history) auditFeature(obs_feature, obs_frame, obs_frame_index, false);
 
             auto factor = std::make_shared<ReprojectionFactor>(
                 ref_frame_pc, obs_frame_pc, ref_feature->velocityInPixel(), obs_feature->velocityInPixel(),
@@ -1487,6 +1566,7 @@ void Optimizer::addDepthMappointMscFactors(ceres::Problem &problem, bool isuseke
         if (backend) backend->tag(id, {-1, static_cast<std::int64_t>(ref_frame->id()),
             static_cast<std::int64_t>(mappoint->id()), std::move(diagnostic_observations), mappoint->depth(),
             mappoint->lidarDepth(), VISUAL_LANDMARK_LIDAR_DEPTH_STD, false});
+        if (history) backend->tagObservationHistory(id, std::move(observation_audit));
     }
 }
 

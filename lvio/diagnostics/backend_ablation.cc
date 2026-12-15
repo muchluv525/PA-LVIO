@@ -11,6 +11,11 @@ int main(int argc, char **argv) {
         return 2;
     }
     try {
+        if (std::string(argv[1]) == "--suite") {
+            if (argc != 4) throw std::runtime_error("Usage: pa_lvio_backend_ablation --suite PLAN.yaml OUTPUT_DIRECTORY");
+            backend_diag::runFactorSuite(YAML::LoadFile(argv[2]), argv[3]);
+            return 0;
+        }
         const std::filesystem::path output(argv[1]);
         std::filesystem::create_directories(output);
         std::ofstream summary(output / "ablation_summary.csv");

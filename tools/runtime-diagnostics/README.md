@@ -72,3 +72,19 @@ compare_replays.py 接受 --backend-review 和 --focus 1703981942.5 1703981945.5
 | ablation_summary.csv、ablation_states.csv、ablation_residual_groups.csv | A–F 各阶段的求解状态、秩、窗口状态修正、分组残差和成本。 |
 
 重复回放时通过传感器时间对齐，优化轮次和关联观测可能变化。因子 ID 与参数块 ID 的范围为当前 optimization_id。边缘化参数 ID 由边缘化数据结构分配，可按状态 ID、时戳和块类型与主图对应。
+
+## MSC 逐因子和 F2M 单因子消融
+
+独立工具也接受一份实验计划。相同快照（schema 1）可以重复载入。
+
+    pa_lvio_backend_ablation --suite PLAN.yaml OUTPUT_DIRECTORY
+
+计划由 snapshots 列表、每项的 file 与 cases 组成。每次 case 可以给出 name、remove（第一次求解前排除的因子序号）、after_first（第二次求解前排除的序号）、shadow（选定 MSC 的 include_depth 以及 omit_observations 参数）和 trace（输出 QR 追踪）。序号从 1 开始，对应快照的 factors 数组和同轮在线 factor_detail.csv 的 factor_id。影子观察索引从 0 开始，按原始 ReprojectionFactor 子项顺序，仅用于离线。它保留相同的重投影和初始逆深度，按相同列主元 Householder QR 去掉一个逆深度方向。
+
+factor_suite.py 是箱涵 858–861 的复现工具。prepare 检查旧快照的因子序号、类别和连接与在线 CSV 一致，生成只读快照实验计划。analyze 将输出和原日志联表，并按位置、速度、零偏、四阶段代价、求解状态和粗差数量校核 A 组。interaction 从逐因子排序生成附加的混合 MSC 与 F2M 组合。image_crosscheck.py 在只读 ROS 2 SQLite 包中定位实际图像，利用旧快照的归一化观测核对像素和独立 CPU LK。CPU 核对的跨关键帧轨迹与原运行逐帧 CUDA 光流有不同的时间跨度和初值，结果不能还原原运行记录。
+
+    python tools/runtime-diagnostics/factor_suite.py prepare RUN_ON_DIRECTORY OUTPUT_DIRECTORY
+    python tools/runtime-diagnostics/factor_suite.py analyze RUN_ON_DIRECTORY OUTPUT_DIRECTORY
+    python tools/runtime-diagnostics/factor_suite.py interaction RUN_ON_DIRECTORY OUTPUT_DIRECTORY
+
+需要采集更多现场来源信息时，在已有 enabled: true、backend_review: true 和 focus_sensor_windows 基础上启用 observation_history: true。跟踪模块保留已入图观测对应的逐帧光流状态、前后向像素误差，以及路标创建和深度来源摘要。焦点轮的快照在 MSC 因子记录中写入 observations_audit。只有原始匹配途径存在观测的光流记录时才填写状态和误差。参考点用帧 ID 和路标 ID 的组合作为特征键。缺失保留为 NaN 或 -1。例如初始化前生成的历史和录制前未采集的光流不能填造。f2m_covariance_detail.csv 保存各局部配准的六维完整协方差与相关系数矩阵，两个配准的跨扫描联合协方差需要额外建立估计。

@@ -1,8 +1,12 @@
 #include "diagnostics/backend_snapshot.h"
+#include "diagnostics/backend_msc.h"
 #include "factors/pose_manifold.h"
 
 #include <Eigen/Eigenvalues>
 #include <algorithm>
+#include <chrono>
+#include <set>
+#include <sstream>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -15,18 +19,25 @@ namespace backend_diag {
 namespace {
 using Matrix = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
+struct Experiment {
+    std::string name;
+    std::set<std::size_t> remove, after_first;
+    std::map<std::size_t, MscEdit> shadow;
+};
+
 struct Graph {
     struct Factor {
         ceres::ResidualBlockId id;
         std::string type;
         bool cull;
+        std::size_t ordinal;
     };
     std::vector<std::vector<double>> values;
     std::vector<Factor> factors;
     ceres::Problem::Options settings;
     std::unique_ptr<ceres::Problem> problem;
 
-    Graph(const YAML::Node &snapshot, const std::string &drop) {
+    Graph(const YAML::Node &snapshot, const std::string &drop, const Experiment *experiment = nullptr) {
         settings.enable_fast_removal = true;
         problem = std::make_unique<ceres::Problem>(settings);
         for (const auto &p : snapshot["parameters"]) values.push_back(p["value"].as<std::vector<double>>());
@@ -41,20 +52,35 @@ struct Graph {
                 problem->SetParameterUpperBound(data, index, b["upper"].as<double>());
             }
         }
+        std::size_t ordinal = 0;
         for (const auto &f : snapshot["factors"]) {
-            const auto type = f["cost"]["type"].as<std::string>();
-            if (type == drop || (drop == "all_stationary" && stationary(type))) continue;
+            ++ordinal;
+            auto type = f["cost"]["type"].as<std::string>();
+            if (type == drop || (drop == "all_stationary" && stationary(type)) ||
+                (experiment && experiment->remove.count(ordinal))) continue;
             std::vector<double *> blocks;
             for (const auto &index : f["blocks"]) blocks.push_back(values.at(index.as<std::size_t>()).data());
             auto cost = Codec::decode(f["cost"]);
+            if (experiment) {
+                const auto shadow = experiment->shadow.find(ordinal);
+                if (shadow != experiment->shadow.end()) {
+                    if (type != "hybrid_msc") throw std::runtime_error("shadow edit requires original MSC");
+                    cost = makeMscShadow(f["cost"], shadow->second);
+                    type = shadow->second.include_depth ? "hybrid_msc_edited" : "visual_msc_shadow";
+                }
+            }
             auto *loss = f["loss"].as<std::string>() == "Huber(1)" ? new ceres::HuberLoss(1.) : nullptr;
             const auto id = problem->AddResidualBlock(cost.release(), loss, blocks);
-            factors.push_back({id, type, f["cull"].as<bool>()});
+            factors.push_back({id, type, f["cull"].as<bool>(), ordinal});
         }
     }
 
-    int cull() {
-        const auto keep = std::remove_if(factors.begin(), factors.end(), [this](const Factor &f) {
+    int cull(const std::set<std::size_t> &extra = {}) {
+        const auto keep = std::remove_if(factors.begin(), factors.end(), [&](const Factor &f) {
+            if (extra.count(f.ordinal)) {
+                problem->RemoveResidualBlock(f.id);
+                return true;
+            }
             if (!f.cull) return false;
             const int dimensions = problem->GetCostFunctionForResidualBlock(f.id)->num_residuals();
             std::vector<double> residual(dimensions);
@@ -106,7 +132,7 @@ Rank rank(Graph &graph) {
 }
 
 void groupStats(Graph &graph, std::ostream &out, std::uint64_t frame, std::uint64_t id, double time,
-                char case_id, const char *stage) {
+                const std::string &case_id, const char *stage) {
     struct Values {
         std::vector<double> abs;
         double raw{}, robust{};
@@ -134,7 +160,34 @@ void groupStats(Graph &graph, std::ostream &out, std::uint64_t frame, std::uint6
     }
 }
 
-void stateDeltas(Graph &graph, const YAML::Node &snapshot, std::ostream &out, char case_id, const char *stage) {
+ceres::Solver::Options solverOptions(const YAML::Node &snapshot) {
+    ceres::Solver::Options options;
+    const auto config = snapshot["options"];
+    options.linear_solver_type = static_cast<ceres::LinearSolverType>(config["linear_solver"].as<int>());
+    options.trust_region_strategy_type = static_cast<ceres::TrustRegionStrategyType>(config["trust_region"].as<int>());
+    options.num_threads = config["threads"].as<int>();
+    return options;
+}
+
+template <typename Record>
+void solve(Graph &graph, const YAML::Node &snapshot, Record record, const std::set<std::size_t> &extra = {}) {
+    auto options = solverOptions(snapshot);
+    record("before", nullptr, 0);
+    ceres::Solver::Summary first;
+    options.max_num_iterations = snapshot["options"]["first_iterations"].as<int>();
+    ceres::Solve(options, graph.problem.get(), &first);
+    record("after_first", &first, 0);
+    if (!first.IsSolutionUsable()) return;
+    const int removed = graph.cull(extra);
+    record("after_outlier_removal", nullptr, removed);
+    ceres::Solver::Summary second;
+    options.max_num_iterations = snapshot["options"]["second_iterations"].as<int>();
+    ceres::Solve(options, graph.problem.get(), &second);
+    record("after_second", &second, removed);
+}
+
+void stateDeltas(Graph &graph, const YAML::Node &snapshot, std::ostream &out, const std::string &case_id,
+                 const char *stage) {
     for (const auto &state : snapshot["states"]) {
         const auto i = state["pose"].as<std::size_t>();
         const auto j = state["mix"].as<std::size_t>();
@@ -267,17 +320,12 @@ void ablate(const YAML::Node &s, std::ostream &out, std::ostream &states, std::o
     const auto before_m = s["parameters"][mix_i]["value"].as<std::vector<double>>();
     const std::array<std::string, 6> exclusions{"none", "lidar_f2m_pose", "hybrid_msc", "lidar_plane_ba",
                                                    "historical_prior", "all_stationary"};
-    auto options = ceres::Solver::Options{};
-    options.linear_solver_type = static_cast<ceres::LinearSolverType>(s["options"]["linear_solver"].as<int>());
-    options.trust_region_strategy_type = static_cast<ceres::TrustRegionStrategyType>(s["options"]["trust_region"].as<int>());
-    options.num_threads = s["options"]["threads"].as<int>();
     for (std::size_t i = 0; i < exclusions.size(); ++i) {
-        const auto case_id = static_cast<char>('A' + i);
+        const std::string case_id(1, static_cast<char>('A' + i));
         const auto &excluded = exclusions[i];
         Graph graph(s, excluded);
         const auto omitted = s["factors"].size() - graph.factors.size();
-        int removed = 0;
-        auto record = [&](const char *stage, const ceres::Solver::Summary *summary) {
+        auto record = [&](const char *stage, const ceres::Solver::Summary *summary, int removed) {
             const auto r = rank(graph);
             const auto &p = graph.values.at(pose_i);
             const auto &m = graph.values.at(mix_i);
@@ -299,18 +347,199 @@ void ablate(const YAML::Node &s, std::ostream &out, std::ostream &states, std::o
             stateDeltas(graph, s, states, case_id, stage);
             groupStats(graph, groups, frame, id, time, case_id, stage);
         };
-        record("before", nullptr);
-        ceres::Solver::Summary first;
-        options.max_num_iterations = s["options"]["first_iterations"].as<int>();
-        ceres::Solve(options, graph.problem.get(), &first);
-        record("after_first", &first);
-        if (!first.IsSolutionUsable()) continue;
-        removed = graph.cull();
-        record("after_outlier_removal", nullptr);
-        ceres::Solver::Summary second;
-        options.max_num_iterations = s["options"]["second_iterations"].as<int>();
-        ceres::Solve(options, graph.problem.get(), &second);
-        record("after_second", &second);
+        solve(graph, s, record);
     }
+}
+namespace {
+
+template <class Derived>
+std::ostream &list(std::ostream &out, const Eigen::MatrixBase<Derived> &values) {
+    for (Eigen::Index i = 0; i < values.rows(); ++i)
+        for (Eigen::Index j = 0; j < values.cols(); ++j) {
+            if (i || j) out << ' ';
+            out << values(i, j);
+        }
+    return out;
+}
+
+std::string ids(const std::set<std::size_t> &values) {
+    std::string text;
+    for (auto id : values) {
+        if (!text.empty()) text += ' ';
+        text += std::to_string(id);
+    }
+    return text;
+}
+
+Experiment readExperiment(const YAML::Node &row, const YAML::Node &snapshot) {
+    Experiment result;
+    result.name = row["name"].as<std::string>();
+    if (result.name.empty() || result.name.find_first_of(",\r\n") != std::string::npos)
+        throw std::runtime_error("invalid experiment name");
+    auto readIds = [&](const YAML::Node &values, auto &out) {
+        for (const auto &v : values) {
+            const auto id = v.as<std::size_t>();
+            if (id == 0 || id > snapshot["factors"].size()) throw std::runtime_error("factor ordinal out of range");
+            out.insert(id);
+        }
+    };
+    readIds(row["remove"], result.remove);
+    readIds(row["after_first"], result.after_first);
+    for (const auto &edit : row["shadow"]) {
+        const auto id = edit["id"].as<std::size_t>();
+        if (!id || id > snapshot["factors"].size() || result.remove.count(id) || result.after_first.count(id))
+            throw std::runtime_error("invalid shadow factor ordinal");
+        MscEdit m;
+        m.include_depth = edit["include_depth"].as<bool>(true);
+        const auto cost = snapshot["factors"][id - 1]["cost"];
+        if (cost["type"].as<std::string>() != "hybrid_msc") throw std::runtime_error("shadow factor is not MSC");
+        const auto observations = cost["frames"].as<std::size_t>() - 1;
+        std::set<std::size_t> omitted;
+        for (const auto &index : edit["omit_observations"]) {
+            const auto n = index.as<std::size_t>();
+            if (n >= observations) throw std::runtime_error("shadow observation out of range");
+            omitted.insert(n);
+        }
+        if (omitted.size() == observations) throw std::runtime_error("remove the whole factor when omitting all observations");
+        m.omitted_observations.assign(omitted.begin(), omitted.end());
+        if (!result.shadow.emplace(id, std::move(m)).second) throw std::runtime_error("repeated shadow ordinal");
+    }
+    return result;
+}
+
+void factorValues(Graph &graph, const YAML::Node &snapshot, std::ostream &factor, std::ostream &trace,
+                  const std::string &case_name, const char *stage, bool capture_trace) {
+    const auto frame = snapshot["frame"].as<std::uint64_t>();
+    const auto id = snapshot["id"].as<std::uint64_t>();
+    const auto time = snapshot["time"].as<double>();
+    for (const auto &f : graph.factors) {
+        if (f.type != "lidar_f2m_pose" && f.type != "hybrid_msc" && f.type != "hybrid_msc_edited" &&
+            f.type != "visual_msc_shadow") continue;
+        const auto *cost = graph.problem->GetCostFunctionForResidualBlock(f.id);
+        Eigen::VectorXd r(cost->num_residuals());
+        double raw{}, robust{};
+        if (!graph.problem->EvaluateResidualBlock(f.id, false, &raw, r.data(), nullptr) ||
+            !graph.problem->EvaluateResidualBlock(f.id, true, &robust, nullptr, nullptr))
+            throw std::runtime_error("factor diagnostic evaluation failed");
+        factor << frame << ',' << id << ',' << time << ',' << case_name << ',' << stage << ',' << f.ordinal << ','
+            << f.type << ',' << cost->num_residuals() << ',' << raw << ',' << robust << ',';
+        list(factor, r) << '\n';
+        if (!capture_trace || f.type != "hybrid_msc") continue;
+        std::vector<double *> keys;
+        graph.problem->GetParameterBlocksForResidualBlock(f.id, &keys);
+        const auto row = snapshot["factors"][f.ordinal - 1]["cost"];
+        const auto hybrid = traceMsc(row, keys, {});
+        const auto visual = traceMsc(row, keys, {false, {}});
+        if (!hybrid.valid) throw std::runtime_error("original MSC trace decomposition failed");
+        const auto a = hybrid.nullspace.transpose() * hybrid.inverse_depth_jacobian;
+        const auto jacobian = (hybrid.nullspace.transpose() * hybrid.retained_jacobian).eval();
+        const double agreement = (hybrid.projected - r).norm();
+        if (agreement > 1e-10 * std::max(1., r.norm()))
+            throw std::runtime_error("MSC trace does not match original factor");
+        trace << frame << ',' << id << ',' << time << ',' << case_name << ',' << stage << ',' << f.ordinal << ','
+            << hybrid.before.size() << ',' << hybrid.projected.size() << ',' << visual.valid << ','
+            << hybrid.inverse_depth_jacobian.norm() << ',' << visual.inverse_depth_jacobian.norm() << ','
+            << a.norm() << ',' << agreement << ',';
+        list(trace, hybrid.before) << ',';
+        list(trace, hybrid.inverse_depth_jacobian) << ',';
+        list(trace, hybrid.nullspace) << ',';
+        list(trace, hybrid.projected) << ',';
+        list(trace, visual.projected) << ',' << jacobian.norm() << '\n';
+    }
+}
+
+} // namespace
+
+void runFactorSuite(const YAML::Node &plan, const std::string &output) {
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](Clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    std::filesystem::create_directories(output);
+    auto open = [&](const char *name) {
+        std::ofstream out(std::filesystem::path(output) / name);
+        if (!out) throw std::runtime_error(std::string("cannot open ") + name);
+        out << std::setprecision(17);
+        return out;
+    };
+    auto summary = open("msc_ablation_summary.csv");
+    auto states = open("msc_ablation_states.csv");
+    auto groups = open("msc_ablation_residuals.csv");
+    auto factor = open("factor_ablation_residuals.csv");
+    auto trace = open("msc_linearization.csv");
+    auto timing = open("factor_suite_timing.csv");
+    std::ostringstream unused;
+    ablationHeaders(unused, states, groups);
+    summary << "frame_id,optimization_id,sensor_time_s,case,stage,remove_ids,post_first_remove_ids,shadow_ids,"
+               "latest_state_id,active_factors,active_dimensions,robust_graph_cost,termination,successful_steps,failed_steps,"
+               "initial_cost,final_cost,cull_removed,rank,dof,h_condition,delta_px_m,delta_py_m,delta_pz_m,"
+               "delta_position_m,delta_attitude_deg,delta_velocity_m_s,delta_bg_rad_s,delta_ba_m_s2,solver_ms,status\n";
+    factor << "frame_id,optimization_id,sensor_time_s,case,stage,factor_id,subtype,dimension,raw_cost,robust_cost,white_residual\n";
+    trace << "frame_id,optimization_id,sensor_time_s,case,stage,factor_id,unprojected_dimension,projected_dimension,"
+             "visual_only_valid,inverse_depth_jacobian_norm,visual_only_inverse_depth_jacobian_norm,nullspace_error,"
+             "original_projection_error,white_before,inverse_depth_jacobian,q2_row_major,white_joint,"
+             "white_visual_only,jacobian_frobenius\n";
+    timing << "frame_id,optimization_id,sensor_time_s,case,snapshot_read_ms,graph_build_ms,solver_total_ms,elapsed_ms,status\n";
+    for (const auto &capture : plan["snapshots"]) {
+        const auto start_load = Clock::now();
+        const auto s = YAML::LoadFile(capture["file"].as<std::string>());
+        const double load_ms = elapsed(start_load);
+        if (s["schema"].as<int>() != 1) throw std::runtime_error("unsupported snapshot schema");
+        const auto frame = s["frame"].as<std::uint64_t>();
+        const auto id = s["id"].as<std::uint64_t>();
+        const auto time = s["time"].as<double>();
+        const auto latest = s["states"][s["states"].size() - 1];
+        const auto pose_i = latest["pose"].as<std::size_t>();
+        const auto mix_i = latest["mix"].as<std::size_t>();
+        const auto p0 = s["parameters"][pose_i]["value"].as<std::vector<double>>();
+        const auto m0 = s["parameters"][mix_i]["value"].as<std::vector<double>>();
+        auto prefix = [&](std::ostream &out, const std::string &name) -> std::ostream & {
+            return out << frame << ',' << id << ',' << time << ',' << name;
+        };
+        for (const auto &row : capture["cases"]) {
+            const auto experiment = readExperiment(row, s);
+            const auto start = Clock::now();
+            double build_ms = NAN, solver_ms = 0.;
+            Graph graph(s, "none", &experiment);
+            build_ms = elapsed(start);
+            std::set<std::size_t> shadows;
+            for (const auto &[ordinal, edit] : experiment.shadow) shadows.insert(ordinal);
+            auto record = [&](const char *stage, const ceres::Solver::Summary *solved, int culled) {
+                if (solved) solver_ms += 1000. * solved->total_time_in_seconds;
+                const auto &p = graph.values.at(pose_i);
+                const auto &m = graph.values.at(mix_i);
+                const Vector3d dp = Eigen::Map<const Vector3d>(p.data()) - Eigen::Map<const Vector3d>(p0.data());
+                const auto attitude = Quaterniond(p[6], p[3], p[4], p[5]).angularDistance(
+                    Quaterniond(p0[6], p0[3], p0[4], p0[5])) * 180. / std::acos(-1.);
+                double value = NAN;
+                Rank spectrum;
+                const bool evaluated = graph.problem->Evaluate({}, &value, nullptr, nullptr, nullptr);
+                if (evaluated) spectrum = rank(graph);
+                prefix(summary, experiment.name) << ',' << stage << ',' << ids(experiment.remove) << ','
+                    << ids(experiment.after_first) << ',' << ids(shadows) << ',' << latest["id"].as<std::uint64_t>()
+                    << ',' << graph.problem->NumResidualBlocks() << ',' << graph.problem->NumResiduals() << ',' << value
+                    << ',' << (solved ? ceres::TerminationTypeToString(solved->termination_type) : "not_run")
+                    << ',' << (solved ? solved->num_successful_steps : 0)
+                    << ',' << (solved ? solved->num_unsuccessful_steps : 0)
+                    << ',' << (solved ? solved->initial_cost : NAN) << ',' << (solved ? solved->final_cost : NAN)
+                    << ',' << culled << ',' << spectrum.rank << ',' << spectrum.dof << ',' << spectrum.condition
+                    << ',' << dp.x() << ',' << dp.y() << ',' << dp.z() << ',' << dp.norm() << ',' << attitude;
+                for (int offset : {0, 3, 6}) summary << ',' << (Eigen::Map<const Vector3d>(m.data() + offset) -
+                    Eigen::Map<const Vector3d>(m0.data() + offset)).norm();
+                summary << ',' << (solved ? 1000. * solved->total_time_in_seconds : 0.) << ','
+                    << (!evaluated ? "evaluation_failed" : (solved && !solved->IsSolutionUsable() ? "solver_unusable" :
+                        (spectrum.rank < spectrum.dof ? "rank_deficient" : "ok"))) << '\n';
+                stateDeltas(graph, s, states, experiment.name, stage);
+                if (!evaluated) return;
+                groupStats(graph, groups, frame, id, time, experiment.name, stage);
+                factorValues(graph, s, factor, trace, experiment.name, stage, row["trace"].as<bool>(false));
+            };
+            solve(graph, s, record, experiment.after_first);
+            prefix(timing, experiment.name) << ',' << load_ms << ',' << build_ms << ',' << solver_ms << ','
+                << elapsed(start) << ",recorded\n";
+        }
+    }
+    if (!summary || !states || !groups || !factor || !trace || !timing)
+        throw std::runtime_error("failed to write factor suite outputs");
 }
 } // namespace backend_diag

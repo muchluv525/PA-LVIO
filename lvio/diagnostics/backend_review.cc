@@ -89,7 +89,8 @@ std::vector<double> physical(const std::vector<double> &r, const std::vector<dou
 }
 } // namespace
 
-Review::Review(const std::filesystem::path &output) : output_(output) {
+Review::Review(const std::filesystem::path &output, bool history)
+    : output_(output), observation_history_(history) {
     std::filesystem::create_directories(output / "backend-snapshots");
     open(factors_, output, "factor_detail.csv",
          "factor_id,subtype,source_id,reference_id,landmark_id,obs_ids,parameter_ids,dimensions,loss,cull_eligible,"
@@ -121,6 +122,8 @@ Review::Review(const std::filesystem::path &output) : output_(output) {
          "full_hessian_eigenvalues,covariance_eigenvalues,prior_sigmas,factor_id,target_state_id,raw_translation,"
          "raw_rotation,white_translation,white_rotation,white_rms,white_max,white_norm,loss,cull_eligible,"
          "raw_translation_norm,raw_rotation_norm,white_translation_norm,white_rotation_norm,body_pose,extrinsic_pose");
+    open(f2m_covariance_, output, "f2m_covariance_detail.csv",
+         "scan_id,scan_time_s,map_generation,covariance_valid,covariance_row_major,correlation_row_major");
     open(marginalization_, output, "marginalization_detail.csv",
          "record,subtype,input_index,block_id,block_address,block_kind,state_id,state_time_s,ambient_size,eliminated,"
          "count,retained_states,eliminated_states,input_factor_count,prior_blocks,valid,elapsed_ms,reference,current,"
@@ -135,9 +138,14 @@ void Review::begin(std::uint64_t frame, std::uint64_t id, double time, bool acti
     time_ = time;
     active_ = active;
     tags_.clear();
+    observations_.clear();
     parameters_.clear();
     residual_ids_.clear();
     block_ids_.clear();
+}
+
+void Review::tagObservationHistory(ceres::ResidualBlockId id, YAML::Node history) {
+    observations_.insert_or_assign(id, std::move(history));
 }
 
 void Review::tag(ceres::ResidualBlockId id, FactorMetadata metadata) { tags_.insert_or_assign(id, std::move(metadata)); }
@@ -197,7 +205,11 @@ void Review::auxiliaryVisual(std::string_view stage, ceres::Problem &problem, ce
 void Review::snapshot(const ceres::Problem &problem, const ceres::Solver::Options &options, int second_iterations,
                       const std::deque<IntegrationStateData> &states) {
     try {
-        const auto node = capture(problem, options, second_iterations, parameters_, tags_, frame_, id_, states);
+        auto node = capture(problem, options, second_iterations, parameters_, tags_, frame_, id_, states);
+        for (const auto &[residual, history] : observations_) {
+            const auto ordinal = residual_ids_.at(residual);
+            node["factors"][ordinal - 1]["observations_audit"] = history;
+        }
         save(node, (output_ / "backend-snapshots" / ("optimization-" + std::to_string(id_) + ".yaml")).string());
     } catch (const std::exception &error) {
         reportError("snapshot", error);
@@ -433,6 +445,14 @@ void Review::localF2m(ceres::Problem &problem, const double *pose, const Eigen::
         const double rotation = Quaterniond(initial.tail<4>()).angularDistance(Quaterniond(solved.tail<4>()))
                                 * 180. / std::acos(-1.);
         std::lock_guard lock(f2m_mutex_);
+        prefix(f2m_covariance_, "local") << scan << ',' << scan_time << ',' << map << ',' << covariance_ok << ',';
+        if (covariance_ok) matrix(f2m_covariance_, covariance);
+        f2m_covariance_ << ',';
+        if (covariance_ok && (covariance.diagonal().array() > 0.).all()) {
+            const auto sd = covariance.diagonal().cwiseSqrt().cwiseInverse().eval();
+            matrix(f2m_covariance_, sd.asDiagonal() * covariance * sd.asDiagonal());
+        }
+        f2m_covariance_ << '\n';
         prefix(f2m_, "local") << "solve," << scan << ',' << scan_time << ',' << map << ',' << map_points << ',';
         list(f2m_, map_frames) << ',' << features << ',' << valid << ',' << removed << ',' << valid - removed << ','
             << ceres::TerminationTypeToString(first.termination_type) << ',' << first.num_successful_steps << ','

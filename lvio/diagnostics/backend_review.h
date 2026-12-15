@@ -11,7 +11,9 @@ namespace backend_diag {
 
 class Review {
 public:
-    explicit Review(const std::filesystem::path &output);
+    explicit Review(const std::filesystem::path &output, bool history);
+    bool observationHistory() const { return observation_history_; }
+    void tagObservationHistory(ceres::ResidualBlockId id, YAML::Node history);
     void begin(std::uint64_t frame, std::uint64_t id, double time, bool active);
     bool active() const { return active_; }
     void tag(ceres::ResidualBlockId id, FactorMetadata metadata);
@@ -39,13 +41,15 @@ private:
     std::filesystem::path output_;
     std::uint64_t frame_{}, id_{}, anchor_{}, attitude_{}, monitor_episode_{};
     double time_{}, monitor_start_{NAN};
-    bool active_{};
+    bool active_{}, observation_history_{};
+    std::unordered_map<ceres::ResidualBlockId, YAML::Node> observations_;
     Metadata tags_;
     Parameters parameters_;
     std::unordered_map<ceres::ResidualBlockId, std::size_t> residual_ids_;
     std::unordered_map<const double *, std::size_t> block_ids_;
     std::unordered_map<std::uint64_t, std::uint64_t> episodes_;
     std::ofstream factors_, connectivity_, visual_, msc_, stationary_, f2m_, marginalization_, groups_;
+    std::ofstream f2m_covariance_;
     std::mutex f2m_mutex_;
 };
 } // namespace backend_diag

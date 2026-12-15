@@ -57,6 +57,11 @@ Tracking::Tracking(Camera::Ptr camera, VisualMap::Ptr map, VisualDrawer::Ptr dra
     YAML::Node config;
     std::vector<double> resolution;
     config = YAML::LoadFile(configfile);
+    const auto diagnostic = config["runtime_diagnostics"];
+    audit_history_ = diagnostic && diagnostic["enabled"].as<bool>(false) &&
+                     diagnostic["backend_review"].as<bool>(false) &&
+                     diagnostic["observation_history"].as<bool>(false);
+
 
     track_max_features_  = config["visual"]["track_max_features"].as<int>();
     track_aiding_source_ = config["visual"]["track_aiding_source"].as<int>();
@@ -481,9 +486,18 @@ int Tracking::depthAssociationReference() {
         // 创建新的路标点
         auto pw       = camera_->cam2world(pc, frame_ref_->pose());
         auto mappoint = VisualMapPoint::createMapPoint(frame_ref_, pw, pts2d_ref_undis[k], depth, mappoint_types[k]);
+        if (audit_history_) {
+            auto &audit = mappoint->depthAudit();
+            audit.initial_source = "lidar_association";
+            audit.created = audit.updated = frame_cur_->stamp();
+            audit.last_update = audit.initial_source;
+            ++audit.lidar_associations;
+        }
 
         auto feature = VisualFeature::createFeature(frame_cur_, velocity_cur_[k], pts2d_cur_undis[k], pts2d_cur_[k],
                                                     VisualFeature::FEATURE_DEPTH_ASSOCIATED);
+        if (audit_history_ && k < reference_flow_audit_.size() &&
+            reference_flow_audit_[k].target_time == frame_cur_->stamp()) feature->recordFlow(reference_flow_audit_[k]);
         mappoint->addObservation(feature);
         feature->addMapPoint(mappoint);
         frame_cur_->addFeature(mappoint->id(), feature);
@@ -508,6 +522,9 @@ int Tracking::depthAssociationReference() {
     }
 
     // 未关联的特征
+
+    if (audit_history_ && reference_flow_audit_.size() == status.size())
+        reduceVector(reference_flow_audit_, status);
     reduceVector(pts2d_ref_, status);
     reduceVector(pts2d_ref_frame_, status);
     reduceVector(pts2d_cur_, status);
@@ -594,6 +611,12 @@ int Tracking::depthAssociationMapPoint() {
 
         // 重设路标点的参考帧
         mappoint->setReferenceFrame(frame_ref_, pw, pts2d_map_undis[k], depth, mappoint_types[k]);
+        if (audit_history_) {
+            auto &audit = mappoint->depthAudit();
+            audit.updated = frame_cur_->stamp();
+            audit.last_update = "lidar_reassociation";
+            ++audit.lidar_associations;
+        }
 
         num_associated++;
 
@@ -741,8 +764,12 @@ bool Tracking::trackMappoint() {
     //                          cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01),
     //                          cv::OPTFLOW_USE_INITIAL_FLOW);
 
+    std::vector<VisualFeature::FlowAudit> flow_audit;
+    if (audit_history_) flow_audit.resize(status.size());
     // 跟踪失败的
     for (size_t k = 0; k < status.size(); k++) {
+        if (audit_history_) flow_audit[k] = {status[k], status_reverse[k], ptsDistance(pts2d_reverse[k], pts2d_map[k]),
+                                             frame_pre_->stamp(), frame_cur_->stamp()};
         if (status[k] && status_reverse[k] && !isOnBorder(pts2d_matched[k]) &&
             (ptsDistance(pts2d_reverse[k], pts2d_map[k]) < 0.5)) {
             status[k] = 1;
@@ -750,6 +777,7 @@ bool Tracking::trackMappoint() {
             status[k] = 0;
         }
     }
+    if (audit_history_) reduceVector(flow_audit, status);
     reduceVector(pts2d_map, status);
     reduceVector(pts2d_matched, status);
     reduceVector(mappoint_matched_, status);
@@ -780,6 +808,7 @@ bool Tracking::trackMappoint() {
         auto velocity = (camera_->pixel2cam(pts2d_matched_undis[k]) - camera_->pixel2cam(pts2d_map_undis[k])) / dt;
         auto feature  = VisualFeature::createFeature(frame_cur_, {velocity.x(), velocity.y()}, pts2d_matched_undis[k],
                                                      pts2d_matched[k], VisualFeature::FEATURE_MATCHED);
+        if (audit_history_) feature->recordFlow(flow_audit[k]);
         mappoint->addObservation(feature);
         feature->addMapPoint(mappoint);
         frame_cur_->addFeature(mappoint->id(), feature);
@@ -803,6 +832,7 @@ bool Tracking::trackMappoint() {
 }
 
 bool Tracking::trackReferenceFrame() {
+    if (audit_history_) reference_flow_audit_.clear();
 
     if (pts2d_ref_.empty()) {
         LOGW << "No new feature in previous frame " << Logging::doubleData(frame_cur_->stamp());
@@ -862,8 +892,11 @@ bool Tracking::trackReferenceFrame() {
     //                          cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01),
     //                          cv::OPTFLOW_USE_INITIAL_FLOW);
 
+    if (audit_history_) reference_flow_audit_.resize(status.size());
     // 剔除跟踪失败的, 正向反向跟踪在0.5个像素以内
     for (size_t k = 0; k < status.size(); k++) {
+        if (audit_history_) reference_flow_audit_[k] = {status[k], status_reverse[k],
+            ptsDistance(pts2d_reverse[k], pts2d_new_[k]), frame_pre_->stamp(), frame_cur_->stamp()};
         if (status[k] && status_reverse[k] && !isOnBorder(pts2d_cur_[k]) &&
             (ptsDistance(pts2d_reverse[k], pts2d_new_[k]) < 0.5)) {
             status[k] = 1;
@@ -871,6 +904,9 @@ bool Tracking::trackReferenceFrame() {
             status[k] = 0;
         }
     }
+
+    if (audit_history_ && reference_flow_audit_.size() == status.size())
+        reduceVector(reference_flow_audit_, status);
     reduceVector(pts2d_ref_, status);
     reduceVector(pts2d_cur_, status);
     reduceVector(pts2d_new_, status);
@@ -914,6 +950,8 @@ bool Tracking::trackReferenceFrame() {
     if (pts2d_cur_.size() >= 15) {
         cv::findFundamentalMat(pts2d_new_undis, pts2d_cur_undis, cv::FM_RANSAC, reprojection_error_std_, 0.99, status);
 
+        if (audit_history_ && reference_flow_audit_.size() == status.size())
+            reduceVector(reference_flow_audit_, status);
         reduceVector(pts2d_ref_, status);
         reduceVector(pts2d_cur_, status);
         reduceVector(pts2d_ref_frame_, status);
@@ -1076,6 +1114,13 @@ bool Tracking::triangulation() {
         auto pc       = camera_->world2cam(pw, frame_ref->pose());
         double depth  = pc.z();
         auto mappoint = VisualMapPoint::createMapPoint(frame_ref, pw, pts2d_ref_undis[k], depth, MAPPOINT_TRIANGULATED);
+        if (audit_history_) {
+            auto &audit = mappoint->depthAudit();
+            audit.initial_source = "triangulation";
+            audit.created = audit.updated = frame_cur_->stamp();
+            audit.last_update = audit.initial_source;
+            ++audit.triangulations;
+        }
 
         // 参考帧特征
         auto feature = VisualFeature::createFeature(frame_ref, velocity_ref_[k], pts2d_ref_undis[k], pts2d_ref_[k],
@@ -1088,6 +1133,8 @@ bool Tracking::triangulation() {
         // 当前帧特征
         feature = VisualFeature::createFeature(frame_cur_, velocity_cur_[k], pts2d_cur_undis[k], pts2d_cur_[k],
                                                VisualFeature::FEATURE_TRIANGULATED);
+        if (audit_history_ && k < reference_flow_audit_.size() &&
+            reference_flow_audit_[k].target_time == frame_cur_->stamp()) feature->recordFlow(reference_flow_audit_[k]);
         mappoint->addObservation(feature);
         feature->addMapPoint(mappoint);
         frame_cur_->addFeature(mappoint->id(), feature);
@@ -1098,6 +1145,9 @@ bool Tracking::triangulation() {
     }
 
     // 由于视差不够未及时三角化的角点
+
+    if (audit_history_ && reference_flow_audit_.size() == status.size())
+        reduceVector(reference_flow_audit_, status);
     reduceVector(pts2d_ref_, status);
     reduceVector(pts2d_ref_frame_, status);
     reduceVector(pts2d_cur_, status);

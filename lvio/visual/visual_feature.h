@@ -36,6 +36,13 @@ class VisualFeature {
 public:
     typedef std::shared_ptr<VisualFeature> Ptr;
 
+    struct FlowAudit {
+        int forward{-1}, backward{-1};
+        double fb_px{NAN}, source_time{NAN}, target_time{NAN};
+    };
+    void recordFlow(FlowAudit audit) { flow_audit_ = audit; }
+    const FlowAudit &flowAudit() const { return flow_audit_; }
+
     enum FeatureType {
         FEATURE_NONE             = -1,
         FEATURE_MATCHED          = 0,
@@ -115,6 +122,7 @@ private:
     bool isoutlier_;
 
     FeatureType type_;
+    FlowAudit flow_audit_;
 };
 
 } // namespace visual

@@ -75,6 +75,8 @@ private:
 
     bool doResetTracking(bool is_reserved);
     bool trackReferenceFrame();
+    bool audit_history_{false};
+    std::vector<VisualFeature::FlowAudit> reference_flow_audit_;
     bool trackMappoint();
     void showTracking();
 

@@ -53,6 +53,7 @@ YAML::Node capture(const ceres::Problem &problem, const ceres::Solver::Options &
                    const std::deque<IntegrationStateData> &states);
 void save(const YAML::Node &payload, const std::string &path);
 void ablate(const YAML::Node &snapshot, std::ostream &summary, std::ostream &states, std::ostream &groups);
+void runFactorSuite(const YAML::Node &plan, const std::string &output);
 void ablationHeaders(std::ostream &summary, std::ostream &states, std::ostream &groups);
 
 } // namespace backend_diag

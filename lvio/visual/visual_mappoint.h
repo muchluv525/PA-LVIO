@@ -46,6 +46,16 @@ class VisualMapPoint {
 public:
     typedef std::shared_ptr<VisualMapPoint> Ptr;
 
+    struct DepthAudit {
+        const char *initial_source{"unknown"}, *last_update{"unknown"};
+        double created{NAN}, updated{NAN};
+        unsigned lidar_associations{}, triangulations{}, solver_updates{};
+        double geometry{NAN}, geometry_sigma{NAN}, gate_time{NAN}, gate_z{NAN};
+        int gate_accepted{-1};
+    };
+    const DepthAudit &depthAudit() const { return depth_audit_; }
+    DepthAudit &depthAudit() { return depth_audit_; }
+
     static constexpr double DEFAULT_DEPTH  = 10.0;
     static constexpr double NEAREST_DEPTH  = 0.1;   // 最近可用路标点深度
     static constexpr double FARTHEST_DEPTH = 200; // 最远可用路标点深度
@@ -178,6 +188,7 @@ private:
 
     ulong id_;
     MapPointType mappoint_type_{MAPPOINT_NONE};
+    DepthAudit depth_audit_;
 };
 
 } // namespace visual
