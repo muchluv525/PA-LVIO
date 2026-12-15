@@ -63,6 +63,8 @@ public:
     bool isNewKeyFrame() const {
         return is_new_keyframe_;
     }
+    size_t diagnosticReferenceTracks() const { return pts2d_cur_.size(); }
+    size_t diagnosticNewFeatures() const { return pts2d_new_.size(); }
 
     double trackingTimeCost() const {
         return tracking_timecost_;

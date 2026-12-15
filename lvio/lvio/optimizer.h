@@ -50,6 +50,8 @@ typedef vector<ResidualId> Residuals;
 typedef vector<std::pair<ResidualId, bool>> ResidualOutliers;
 typedef vector<std::pair<ResidualId, lidar::LidarFeature::Ptr>> LidarResiduals;
 
+namespace runtime_diag { class Logger; }
+
 class Optimizer {
 
 public:
@@ -65,6 +67,8 @@ public:
                       deque<PreBasePtr> &preintegrationlist);
 
     const vector<double> &reprojectionError();
+
+    void setRuntimeDiagnostics(runtime_diag::Logger *logger) { runtime_diagnostics_ = logger; }
 
     void constructPrior(const StateData &statedata, bool is_zero_velocity);
     void constructInitializationPrior(const StateData &anchor, const Vector3d &gyro, const Vector3d &accel,
@@ -121,6 +125,7 @@ private:
 
     void lidarFrameToMapOptimization(lidar::LidarFrame::Ptr frame);
     std::unique_ptr<stationary::LidarInformation> stationary_information_;
+    runtime_diag::Logger *runtime_diagnostics_{nullptr};
     Vector3d stationary_axis_body_ = Vector3d::UnitX();
     stationary::Recovery stationary_states_;
     stationary::CondensedEdges stationary_edges_;

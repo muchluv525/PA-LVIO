@@ -22,6 +22,7 @@
 #define PREINTEGRATION_FACTOR_H
 
 #include "preintegration/preintegration_base.h"
+#include "preintegration/preintegration_normal.h"
 
 #include <ceres/ceres.h>
 
@@ -64,6 +65,13 @@ public:
         }
 
         return true;
+    }
+
+    // The original Evaluate updates the preintegration's Jacobian scratch state.
+    std::unique_ptr<ceres::CostFunction> diagnosticSnapshot() const {
+        const auto *normal = dynamic_cast<const PreintegrationNormal *>(preintegration_.get());
+        if (!normal) return {};
+        return std::make_unique<PreintegrationFactor>(normal->diagnosticSnapshot());
     }
 
 private:

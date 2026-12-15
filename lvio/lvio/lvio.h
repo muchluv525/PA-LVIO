@@ -101,6 +101,8 @@ private:
     int lvioVisualTrackingProcessing(VisualFrame::Ptr frame);
     int lvioLidarProcessing(LidarFrame::Ptr frame);
     bool lvioOptimizationProcessing();
+    void redoInsWithDiagnostics(const IntegrationState &state, std::size_t reserved);
+    void recordDiagnosticLidar(const LidarFrame::Ptr &frame, bool keyframe);
     bool lvioVisualVisualization();
     bool lvioLidarVisualization(LidarFrame::Ptr frame, PointCloudPtr map_pointcloud);
 
@@ -178,6 +180,7 @@ private:
     lidar::LidarMap::Ptr lidar_map_;
     lidar::LidarViewer::Ptr lidar_viewer_;
     Optimizer::Ptr optimizer_;
+    std::shared_ptr<runtime_diag::Logger> runtime_diagnostics_;
     std::unique_ptr<stationary::Diagnostics> stationary_diagnostics_;
     bool stationary_updates_{false};
     std::unique_ptr<stationary::AttitudeStillCheck> stationary_attitude_check_;

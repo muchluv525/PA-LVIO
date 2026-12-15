@@ -18,6 +18,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "diagnostics/runtime_diagnostics.h"
 #include "lvio/optimizer.h"
 #include "stationary/position_hold_factor.h"
 #include "stationary/stationary_attitude_factors.h"
@@ -321,6 +322,10 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
     LOGI << msg << " factors";
 
     const auto probe_time = timelist.back();
+    if (runtime_diagnostics_) {
+        runtime_diagnostics_->beginOptimization(statedatalist.back());
+        runtime_diagnostics_->stage("before", problem, statedatalist);
+    }
     jump_probe::graph(probe_time, "first_before", problem, statedatalist);
     jump_probe::imu(probe_time, preintegrationlist, statedatalist);
     jump_probe::costs(probe_time, "first_before", problem, statedatalist);
@@ -338,6 +343,9 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
         jump_probe::costs(probe_time, "first_after", problem, statedatalist);
         iterations_[0] = summary.num_successful_steps;
         timecosts_[0]  = timecost.costInMillisecond();
+        if (runtime_diagnostics_) {
+            runtime_diagnostics_->stage("after_first", problem, statedatalist, &summary);
+        }
     }
 
     // 粗差检测和剔除
@@ -381,6 +389,9 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
         }
     }
 
+    if (runtime_diagnostics_) {
+        runtime_diagnostics_->stage("after_outlier_removal", problem, statedatalist);
+    }
     jump_probe::graph(probe_time, "second_before", problem, statedatalist);
     jump_probe::costs(probe_time, "second_before", problem, statedatalist);
 
@@ -399,6 +410,9 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
         jump_probe::costs(probe_time, "second_after", problem, statedatalist);
         iterations_[1] = summary.num_successful_steps;
         timecosts_[1]  = timecost.costInMillisecond();
+        if (runtime_diagnostics_) {
+            runtime_diagnostics_->stage("after_second", problem, statedatalist, &summary);
+        }
 
         if ((is_use_visual_ && !visual_map_->isWindowFull()) || (is_use_lidar_ && !lidar_map_->isWindowFull())) {
             // 进行必要的重积分
@@ -1128,6 +1142,17 @@ bool Optimizer::marginalization(deque<double> &timelist, deque<StateData> &state
         timelist.pop_front();
         statedatalist.pop_front();
         preintegrationlist.pop_front();
+    }
+
+    if (runtime_diagnostics_) {
+        const auto &prior = last_marginalization_info_;
+        const bool valid = prior && prior->isValid();
+        const bool sample = valid && runtime_diagnostics_->sample();
+        runtime_diagnostics_->marginalization({valid, statedatalist.size() + num_marg, statedatalist.size(),
+            preintegrationlist.size() + num_marg, preintegrationlist.size(),
+            last_marginalization_parameter_blocks_.size(), prior ? prior->marginalizedSize() : 0,
+            prior ? prior->remainedSize() : 0, sample ? prior->linearizedResiduals().norm() : 0.,
+            sample ? prior->linearizedJacobians().norm() : 0., timecosts_[2]});
     }
 
     LOGI << "Marginalize " << num_marg << " states, last time " << Logging::doubleData(last_time) << ", costs "
@@ -2025,7 +2050,22 @@ void Optimizer::doReintegration(deque<PreBasePtr> &preintegrationlist, deque<Sta
         Vector3d dba           = preintegrationlist[k]->deltaState().ba - state.ba;
         if ((dbg.norm() > 6 * integration_parameters_->gyr_bias_std) ||
             (dba.norm() > 6 * integration_parameters_->acc_bias_std)) {
+            IntegrationState diagnostic_before{};
+            std::chrono::steady_clock::time_point diagnostic_start{};
+            if (runtime_diagnostics_) {
+                const auto &delta = preintegrationlist[k]->deltaState();
+                diagnostic_before = {preintegrationlist[k]->endTime(), delta.p, delta.q, delta.v, delta.bg, delta.ba};
+                diagnostic_start = std::chrono::steady_clock::now();
+            }
             preintegrationlist[k]->reintegration(state);
+            if (runtime_diagnostics_) {
+                const auto &edge = preintegrationlist[k];
+                const auto &delta = edge->deltaState();
+                const IntegrationState diagnostic_after{edge->endTime(), delta.p, delta.q, delta.v, delta.bg, delta.ba};
+                runtime_diagnostics_->propagation("preintegration", state, diagnostic_before, diagnostic_after,
+                    edge->startTime(), edge->endTime(), edge->imuBuffer().size(),
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diagnostic_start).count());
+            }
             cnt++;
         }
     }

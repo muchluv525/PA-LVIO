@@ -1,4 +1,5 @@
 #pragma once
+#include "diagnostics/runtime_diagnostics.h"
 
 #include "common/misc.h"
 #include <algorithm>
@@ -27,6 +28,7 @@ inline const char *stageName(InitializationState state) {
 }
 
 struct AttemptTrace {
+    runtime_diag::Logger *runtime_diagnostics{nullptr};
     std::ofstream &stream;
     InitializationState &state;
     double start;
@@ -44,6 +46,12 @@ struct AttemptTrace {
 
     ~AttemptTrace() {
         const bool ready = state == InitializationState::Ready;
+        if (runtime_diagnostics) {
+            runtime_diagnostics->initializationAttempt({start, end, excitation, condition, baseline, map_rms, joint_px,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - clock).count(),
+                1000. * (std::clock() - cpu) / CLOCKS_PER_SEC, frames, features, links, imu_samples, landmarks,
+                linear_rank, static_cast<int>(state), ready, reason});
+        }
         const auto stage = stageName(state);
         if (stream.is_open()) {
             std::replace(reason.begin(), reason.end(), ',', ';');

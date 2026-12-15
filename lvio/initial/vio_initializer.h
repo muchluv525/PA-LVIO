@@ -35,6 +35,7 @@ public:
     bool usesMultiWindowPrior() const { return config_.use_multi_window_prior; }
     double oldestTime() const;
     InitializationState state() const { return state_; }
+    void setRuntimeDiagnostics(runtime_diag::Logger *logger) { runtime_diagnostics_ = logger; }
 
 private:
     struct Observation {
@@ -66,6 +67,7 @@ private:
     InitializerConfig config_;
     InitializationState state_{InitializationState::WaitingData};
     std::ofstream attempts_, seeds_;
+    runtime_diag::Logger *runtime_diagnostics_{nullptr};
     int next_id_{0};
     double last_attempt_{0.};
     std::deque<Frame> frames_;

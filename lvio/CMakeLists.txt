@@ -10,6 +10,7 @@ file(GLOB_RECURSE LVIO_SOURCE
     stationary/jump_probe.cc
     stationary/condensed_edges.cc
     stationary/diagnostics.cc
+    diagnostics/runtime_diagnostics.cc
     initial/alignment.cc
     initial/lidar_motion.cc
     initial/lidar_scale.cc

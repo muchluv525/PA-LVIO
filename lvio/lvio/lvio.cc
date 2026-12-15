@@ -18,6 +18,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "diagnostics/runtime_diagnostics.h"
 #include "lvio/lvio.h"
 #include "stationary/jump_probe.h"
 
@@ -52,6 +53,7 @@ LVIO::LVIO(const string &configfile, const string &outputpath, visual::VisualDra
     YAML::Node config;
     std::vector<double> vecdata;
     config = YAML::LoadFile(configfile);
+    runtime_diagnostics_ = runtime_diag::Logger::create(config["runtime_diagnostics"], outputpath);
 
     // 文件IO
     visual_pts_filesaver_  = FileSaver::create(outputpath + "/visual_mappoint.txt", 3);
@@ -179,6 +181,7 @@ LVIO::LVIO(const string &configfile, const string &outputpath, visual::VisualDra
             vins_initializer_ = std::make_shared<vins_init::Initializer>(
                 camera_, drawer, optimize_window_size, config["visual"]["track_max_features"].as<int>(),
                 config["optimizer"]["optimize_reprojection_std"].as<double>(), std::move(init), outputpath);
+            vins_initializer_->setRuntimeDiagnostics(runtime_diagnostics_.get());
             LOGI << "Waiting for VINS-Fusion visual-inertial initialization";
         }
     }
@@ -194,6 +197,7 @@ LVIO::LVIO(const string &configfile, const string &outputpath, visual::VisualDra
 
     // 优化对象
     optimizer_ = std::make_shared<Optimizer>(configfile, integration_parameters_, visual_map_, camera_, lidar_map_);
+    optimizer_->setRuntimeDiagnostics(runtime_diagnostics_.get());
     const auto stationary_config = config["stationary_recovery"];
     const bool stationary_logs = stationary_config && stationary_config["diagnostics"].as<bool>(false);
     stationary_updates_ = is_use_visual_ && stationary_config &&
@@ -441,12 +445,27 @@ void LVIO::runFusion() {
         }
         is_fusing_ = true;
 
+        if (runtime_diagnostics_) {
+            if (stationary_tick > 0.) {
+                runtime_diagnostics_->beginFrame("stationary_tick", stationary_tick);
+            } else if (visual_frame && (vins_initializer_ || lviostate_ >= LVIO_INITIALIZING_VISUAL)) {
+                runtime_diagnostics_->beginFrame("image", visual_frame->stamp());
+            } else if (lidar_frame && lviostate_ >= LVIO_INITIALIZING_VISUAL) {
+                runtime_diagnostics_->beginFrame("lidar", lidar_frame->stamp());
+            }
+        }
+
         // 融合状态
         if (stationary_tick > 0.0) {
             doInsMechanization(stationary_tick + imudatadt_ * 2.0);
             is_need_optimization = tryStationaryUpdate(stationary_tick);
         } else if (vins_initializer_) {
             if (visualInertialInitialization(visual_frame)) {
+                if (runtime_diagnostics_) {
+                    runtime_diagnostics_->initialization("visual_inertial", visual_frame->stamp(), true,
+                        static_cast<int>(vins_initializer_->state()), ins_window_.size(),
+                        visual_frame->numFeatures());
+                }
                 vins_initializer_.reset();
                 lviostate_ = LVIO_NORMAL;
                 is_need_optimization = true;
@@ -468,17 +487,25 @@ void LVIO::runFusion() {
 
             // 等待IMU数据有效并加入INS窗口
             double current_time = last_update_time + INS_INITIALIZATION_INTERVAL;
+            if (runtime_diagnostics_) runtime_diagnostics_->beginFrame("imu_initialization", current_time);
             if (!waitImuAddToInsWindow(current_time)) {
                 break;
             }
 
             // 初始化参数, 第一个节点
             if (lvioInitialization(last_update_time, current_time)) {
+                if (runtime_diagnostics_) {
+                    runtime_diagnostics_->initialization("legacy", current_time, true,
+                        static_cast<int>(lviostate_), ins_window_.size(), 0);
+                }
                 if (is_use_visual_) {
                     lviostate_ = LVIO_INITIALIZING_VISUAL;
                 } else if (is_use_lidar_) {
                     lviostate_ = LVIO_NORMAL;
                 }
+            } else if (runtime_diagnostics_) {
+                runtime_diagnostics_->initialization("legacy", current_time, false,
+                    static_cast<int>(lviostate_), ins_window_.size(), 0);
             }
             last_update_time = current_time;
         } else if (lviostate_ >= LVIO_INITIALIZING_VISUAL) {
@@ -559,11 +586,13 @@ void LVIO::runFusion() {
 
                     // 更新点云特征
                     lidar_map_->updateLidarFeaturesInMap();
+                    recordDiagnosticLidar(lidar_frame, true);
 
                     is_need_optimization = true;
                 } else if (result == 0) {
                     // 非关键帧累积
                     lidar_nonkeyframes_.push_back(lidar_frame);
+                    recordDiagnosticLidar(lidar_frame, false);
                 }
             }
         }
@@ -576,7 +605,7 @@ void LVIO::runFusion() {
 
             // 更新窗口内状态
             auto state = Preintegration::stateFromData(statedatalist_.back());
-            MISC::redoInsMechanization(integration_parameters_, state, RESERVED_INS_NUM, ins_window_);
+            redoInsWithDiagnostics(state, RESERVED_INS_NUM);
 
             // 可视化
             if (is_use_visualization_) {
@@ -702,6 +731,32 @@ void LVIO::runFusion() {
              << vins_init::stageName(vins_initializer_->state());
     }
     LOGI << "Fusion thread is exited";
+}
+
+void LVIO::recordDiagnosticLidar(const LidarFrame::Ptr &frame, bool keyframe) {
+    if (!runtime_diagnostics_) return;
+    const auto raw = frame->rawPointCloud();
+    const auto filtered = frame->pointCloudLidar();
+    runtime_diagnostics_->lidar({frame->stamp(), frame->startTime(), frame->endTime(), frame->id(),
+        raw ? raw->size() : 0, filtered ? filtered->size() : 0, frame->features().size(),
+        frame->globalMapFeatures().size(), lidar_map_->keyframes().size(), keyframe});
+}
+
+void LVIO::redoInsWithDiagnostics(const IntegrationState &state, std::size_t reserved) {
+    if (!runtime_diagnostics_ || ins_window_.empty()) {
+        MISC::redoInsMechanization(integration_parameters_, state, reserved, ins_window_);
+        return;
+    }
+    const auto before = ins_window_.back().second;
+    const auto first_time = ins_window_.front().first.time;
+    const auto end_time = ins_window_.back().first.time;
+    const auto size = ins_window_.size();
+    const auto start = std::chrono::steady_clock::now();
+    MISC::redoInsMechanization(integration_parameters_, state, reserved, ins_window_);
+    if (!ins_window_.empty()) {
+        runtime_diagnostics_->propagation("ins_mechanization", state, before, ins_window_.back().second, first_time,
+            end_time, size, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    }
 }
 
 bool LVIO::lvioOptimizationProcessing() {
@@ -915,6 +970,7 @@ int LVIO::lvioVisualTrackingProcessing(VisualFrame::Ptr frame) {
 
     // 进行机械编排处理
     if (!waitImuDoInsMechanization(frame->stamp())) {
+        if (runtime_diagnostics_) runtime_diagnostics_->event("visual_wait_for_imu_failed", frame->stamp(), 0.);
         return -1;
     }
 
@@ -927,6 +983,17 @@ int LVIO::lvioVisualTrackingProcessing(VisualFrame::Ptr frame) {
 
     // 加锁, 和点云投影冲突
     auto trackstate = tracking_->track(frame, pointcloud);
+    if (runtime_diagnostics_) {
+        std::size_t depth = 0;
+        for (const auto &entry : frame->features()) {
+            const auto point = entry.second->getMapPoint();
+            if (point && point->mapPointType() == visual::MAPPOINT_DEPTH_ASSOCIATED) ++depth;
+        }
+        runtime_diagnostics_->visual({frame->stamp(), tracking_->trackingTimeCost(), frame->id(), frame->numFeatures(),
+            depth, tracking_->diagnosticReferenceTracks(), tracking_->diagnosticNewFeatures(),
+            static_cast<int>(trackstate), static_cast<int>(frame->keyFrameState()), tracking_->isNewKeyFrame()},
+            trackstate == visual::TRACK_LOST);
+    }
 
     if (trackstate == visual::TRACK_LOST) {
         LOGE << "Tracking lost at " << Logging::doubleData(frame->stamp());
@@ -1034,6 +1101,7 @@ int LVIO::lvioLidarProcessing(LidarFrame::Ptr frame) {
 
     // 进行机械编排处理
     if (!waitImuDoInsMechanization(frame->endTime())) {
+        if (runtime_diagnostics_) runtime_diagnostics_->event("lidar_wait_for_imu_failed", frame->endTime(), 0.);
         return -1;
     }
 
@@ -1631,7 +1699,7 @@ bool LVIO::visualInertialInitialization(const VisualFrame::Ptr &frame) {
     timelist_.swap(staged_times);
     preintegrationlist_.swap(staged_intervals);
     for (const auto &state : result.states) {
-        MISC::redoInsMechanization(integration_parameters_, state, ins_window_.size(), ins_window_);
+        redoInsWithDiagnostics(state, ins_window_.size());
     }
     if (initialization_uses_map_) {
         optimizer_->constructInitializationPrior(statedatalist_.front(), result.gyro_prior,
@@ -1734,7 +1802,7 @@ bool LVIO::lvioInitialization(double last_time, double current_time) {
             .bg   = bg,
             .ba   = {0, 0, 0},
         };
-        MISC::redoInsMechanization(integration_parameters_, state, RESERVED_INS_NUM * 2, ins_window_);
+        redoInsWithDiagnostics(state, RESERVED_INS_NUM * 2);
         current_velocity = ins_window_.back().second.v.norm();
         LOGI << "Current velocity is " << current_velocity;
     }
@@ -1807,7 +1875,7 @@ bool LVIO::lvioInitialization(double last_time, double current_time) {
 
     // 计算第一秒的INS结果
     state = Preintegration::stateFromData(statedatalist_.back());
-    MISC::redoInsMechanization(integration_parameters_, state, RESERVED_INS_NUM, ins_window_);
+    redoInsWithDiagnostics(state, RESERVED_INS_NUM);
     {
         // 输出第一秒的结果
         write_state_mutex_.lock();
@@ -1997,6 +2065,7 @@ bool LVIO::accumulateDynamicPointcloud(double end_time) {
         lidar_map_->updateLidarFeaturesInMap();
     }
 
+    recordDiagnosticLidar(keyframe, true);
     return true;
 }
 

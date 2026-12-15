@@ -39,6 +39,20 @@ public:
                                          double *jacobian) override;
     Eigen::MatrixXd residualJacobianMix1(const IntegrationState &state0, const IntegrationState &state1,
                                          double *jacobian) override;
+    std::shared_ptr<PreintegrationNormal> diagnosticSnapshot() const {
+        // Copy the measurement and its linearization without reading the evaluation scratch state.
+        const IntegrationState seed{start_time_, Vector3d::Zero(), Quaterniond::Identity(), Vector3d::Zero(),
+                                    delta_state_.bg, delta_state_.ba};
+        auto snapshot = std::make_shared<PreintegrationNormal>(parameters_, imu_buffer_.front(), seed);
+        snapshot->delta_state_ = {end_time_, delta_state_.p, delta_state_.q, delta_state_.v,
+                                  delta_state_.bg, delta_state_.ba};
+        snapshot->delta_time_ = delta_time_;
+        snapshot->end_time_ = end_time_;
+        snapshot->jacobian_ = jacobian_;
+        snapshot->covariance_ = covariance_;
+        return snapshot;
+    }
+
     int numResiduals() override;
     int numMixParametersBlocks() override;
     vector<int> numBlocksParameters() override;

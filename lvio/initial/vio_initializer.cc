@@ -292,6 +292,7 @@ bool Initializer::reconstruct(const Window &window, const Pose &camera_in_body,
     const int count = static_cast<int>(window.size());
     state_ = InitializationState::VisualSfm;
     AttemptTrace trace(attempts_, state_, window.front()->image->stamp(), window.back()->image->stamp(), count);
+    trace.runtime_diagnostics = runtime_diagnostics_;
     trace.reason = "insufficient visual structure or parallax";
     std::map<int, SFMFeature> tracks;
     for (int i = 0; i < count; ++i) {
