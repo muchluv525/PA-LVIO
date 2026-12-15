@@ -6,7 +6,18 @@ include_directories(
     ${PROJECT_SOURCE_DIR})
 file(GLOB_RECURSE LVIO_SOURCE
     lvio/lvio.cc
-    lvio/optimizer.cc)
+    lvio/optimizer.cc
+    stationary/jump_probe.cc
+    stationary/condensed_edges.cc
+    stationary/diagnostics.cc
+    initial/alignment.cc
+    initial/lidar_motion.cc
+    initial/lidar_scale.cc
+    initial/inertial_optimizer.cc
+    initial/initialization_evaluator.cc
+    initial/joint_initializer.cc
+    initial/initial_sfm.cpp
+    initial/vio_initializer.cc)
 add_library(lvio SHARED
     ${LVIO_SOURCE})
 
@@ -67,3 +78,9 @@ find_package(absl REQUIRED)
 target_link_libraries(${PROJECT_NAME}
     absl::strings
     absl::str_format)
+
+add_executable(pa_lvio_condensed_edges_test stationary/condensed_edges_test.cc stationary/condensed_edges.cc)
+target_link_libraries(pa_lvio_condensed_edges_test preintegration factors common lidar fileio ${CERES_LIBRARIES})
+target_compile_definitions(pa_lvio_condensed_edges_test PRIVATE EIGEN_MALLOC_ALREADY_ALIGNED=1)
+target_compile_options(pa_lvio_condensed_edges_test PRIVATE -O1 -fsanitize=address,undefined -fno-omit-frame-pointer)
+target_link_options(pa_lvio_condensed_edges_test PRIVATE -fsanitize=address,undefined)

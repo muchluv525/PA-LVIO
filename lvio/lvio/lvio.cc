@@ -19,11 +19,14 @@
  */
 
 #include "lvio/lvio.h"
+#include "stationary/jump_probe.h"
 
 #include "common/logging.h"
 #include "common/misc.h"
 #include "common/output_frame.h"
 #include "common/timecost.h"
+#include "initial/vio_initializer.h"
+#include "initial/coarse_prior.h"
 #include "lidar/pointcloud.h"
 
 #include <pcl/filters/approximate_voxel_grid.h>
@@ -37,8 +40,11 @@
 #include <cstdlib>
 
 LVIO::LVIO(const string &configfile, const string &outputpath, visual::VisualDrawer::Ptr visual_drawer,
-           lidar::LidarViewer::Ptr lidar_viewer, TrajectoryFrame trajectory_frame)
-    : trajectory_frame_(trajectory_frame) {
+           lidar::LidarViewer::Ptr lidar_viewer, TrajectoryFrame trajectory_frame,
+           OdometryCallback odometry_callback, InputMode input_mode)
+    : trajectory_frame_(trajectory_frame)
+    , odometry_callback_(std::move(odometry_callback))
+    , input_mode_(input_mode) {
     // 初始状态
     lviostate_ = LVIO_ERROR;
 
@@ -152,6 +158,29 @@ LVIO::LVIO(const string &configfile, const string &outputpath, visual::VisualDra
             visual_drawer_thread_ = std::thread(&visual::VisualDrawer::run, visual_drawer_);
         }
         tracking_ = std::make_shared<visual::Tracking>(camera_, visual_map_, visual_drawer_, configfile, outputpath);
+        auto init = vins_init::readInitializerConfig(config);
+        legacy_multi_window_prior_ = init.mode == vins_init::Mode::Legacy && init.use_multi_window_prior;
+        if (!init.use_lidar_scale && (is_use_lidar_ || is_use_lidar_depth_) &&
+            (init.mode == vins_init::Mode::Map || init.mode == vins_init::Mode::MapJoint)) {
+            LOGW << "Using linear visual-inertial initialization for LiDAR mode";
+            init.mode = vins_init::Mode::Linear;
+        }
+        if (init.use_lidar_scale && !is_use_lidar_) {
+            throw std::invalid_argument("Initialization LiDAR scale requires lidar.is_use_lidar");
+        }
+        if (init.mode != vins_init::Mode::Legacy) {
+            const auto drawer = is_use_visualization_ ? visual_drawer_ : nullptr;
+            if (init.diagnostics) {
+                startup_diagnostics_ = std::make_shared<vins_init::PostDiagnostics>(outputpath);
+            }
+            initialization_uses_map_ = init.mode == vins_init::Mode::Map || init.mode == vins_init::Mode::MapJoint;
+            initialization_gyro_prior_ = init.inertial.gyro_prior;
+            initialization_accel_prior_ = init.inertial.accel_prior;
+            vins_initializer_ = std::make_shared<vins_init::Initializer>(
+                camera_, drawer, optimize_window_size, config["visual"]["track_max_features"].as<int>(),
+                config["optimizer"]["optimize_reprojection_std"].as<double>(), std::move(init), outputpath);
+            LOGI << "Waiting for VINS-Fusion visual-inertial initialization";
+        }
     }
 
     // 激光处理及可视化
@@ -165,12 +194,67 @@ LVIO::LVIO(const string &configfile, const string &outputpath, visual::VisualDra
 
     // 优化对象
     optimizer_ = std::make_shared<Optimizer>(configfile, integration_parameters_, visual_map_, camera_, lidar_map_);
+    const auto stationary_config = config["stationary_recovery"];
+    const bool stationary_logs = stationary_config && stationary_config["diagnostics"].as<bool>(false);
+    stationary_updates_ = is_use_visual_ && stationary_config &&
+                          stationary_config["independent_updates"].as<bool>(false);
+    if (stationary_logs || stationary_updates_) {
+        stationary_diagnostics_ = std::make_unique<stationary::Diagnostics>(outputpath, stationary_logs);
+    }
+    if (stationary_updates_) {
+
+        const auto cleanup = stationary_config["cleanup_mode"].as<std::string>("original");
+        retain_auxiliary_nodes_ = cleanup == "retain";
+        condense_auxiliary_nodes_ = cleanup == "schur" || cleanup == "schur_boundary";
+        preserve_stationary_boundaries_ = cleanup == "boundary" || cleanup == "schur_boundary";
+        if (cleanup != "original" && !retain_auxiliary_nodes_ && !condense_auxiliary_nodes_ && !preserve_stationary_boundaries_) {
+            throw std::runtime_error("unknown stationary cleanup mode");
+        }
+        stationary_update_period_ = stationary_config["update_period_seconds"].as<double>(0.25);
+        const double position_noise = stationary_config["position_std_per_sqrt_second"].as<double>(0.05);
+        if (!std::isfinite(stationary_update_period_) || stationary_update_period_ < 0.12 ||
+            stationary_update_period_ > 1.0 || !std::isfinite(position_noise) || position_noise <= 0.0) {
+            throw std::runtime_error("invalid stationary recovery timing or position noise");
+        }
+        if (stationary_config["relative_position"].as<bool>(false)) {
+            optimizer_->enableStationaryPosition(position_noise);
+        }
+        const double anchor_std = stationary_config["position_anchor_std"].as<double>(0.0);
+        if (!std::isfinite(anchor_std) || anchor_std < 0.0) {
+            throw std::invalid_argument("Invalid stationary position anchor noise");
+        }
+        if (is_use_zupt_) {
+            optimizer_->enableStationaryAnchor(anchor_std);
+            const double attitude_std = stationary_config["attitude_hold_std_deg"].as<double>(0.);
+            const double gyro_std = stationary_config["gyro_bias_at_rest_std"].as<double>(0.001);
+            if (!std::isfinite(attitude_std) || attitude_std < 0. ||
+                !std::isfinite(gyro_std) || gyro_std <= 0.) {
+                throw std::invalid_argument("Invalid stationary attitude noise");
+            }
+            if (attitude_std > 0.) {
+                stationary_attitude_check_ = std::make_unique<stationary::AttitudeStillCheck>();
+                optimizer_->enableStationaryAttitude(attitude_std * D2R, gyro_std);
+            }
+        }
+    }
+    if (stationary_logs) {
+        Vector3d diagnostic_axis = is_use_visual_ ? Vector3d(pose_b_c_.R.col(2)) : Vector3d::UnitX();
+        if (stationary_config["axis_body_frd"]) {
+            const auto axis = stationary_config["axis_body_frd"].as<std::vector<double>>();
+            if (axis.size() != 3) {
+                throw std::runtime_error("stationary_recovery.axis_body_frd must have three components");
+            }
+            diagnostic_axis = Vector3d(axis.data());
+        }
+        if (!diagnostic_axis.allFinite() || diagnostic_axis.norm() < 1e-8) {
+            throw std::runtime_error("stationary_recovery.axis_body_frd must be finite and nonzero");
+        }
+        optimizer_->enableStationaryInformation(outputpath, diagnostic_axis.normalized());
+    }
 
     // 融合处理三个线程
-    fusion_thread_ = std::thread(&LVIO::runFusion, this);
-
-    // 更新系统状态, 进入初始化状态
     lviostate_ = LVIO_INITIALIZING;
+    fusion_thread_ = std::thread(&LVIO::runFusion, this);
 }
 
 bool LVIO::addNewImu(const IMU &imu) {
@@ -185,6 +269,10 @@ bool LVIO::addNewImu(const IMU &imu) {
 
 bool LVIO::addNewVisualFrame(const VisualFrame::Ptr &frame) {
     Lock lock(visual_frame_buffer_mutex_);
+    if (input_mode_ == InputMode::Realtime && visual_frame_buffer_.size() == REALTIME_IMAGE_BUFFER_SIZE) {
+        visual_frame_buffer_.pop();
+        LOG_EVERY_N_SEC(WARNING, 5) << "Live image queue is full; dropping the oldest image";
+    }
     visual_frame_buffer_.push(frame);
 
     return true;
@@ -193,6 +281,13 @@ bool LVIO::addNewVisualFrame(const VisualFrame::Ptr &frame) {
 bool LVIO::addNewLidarFrame(const LidarFrame::Ptr &frame) {
     // 需要构建初始地图
     Lock lock(lidar_frame_buffer_mutex_);
+    if (input_mode_ == InputMode::Realtime) {
+        const auto max_frames = std::max<size_t>(1, std::ceil(REALTIME_LIDAR_BUFFER_SECONDS * lidar_frame_rate_));
+        if (lidar_frame_buffer_.size() == max_frames) {
+            lidar_frame_buffer_.pop();
+            LOG_EVERY_N_SEC(WARNING, 5) << "Live LiDAR queue is full; dropping the oldest frame";
+        }
+    }
     lidar_frame_buffer_.push(frame);
 
     return true;
@@ -205,7 +300,9 @@ bool LVIO::addNewPointCloud(PointCloudCustomPtr pointcloud) {
 
         // 拷贝点云数据
         lidar_point_buffer_.insert(lidar_point_buffer_.end(), pointcloud->points.begin(), pointcloud->points.end());
-        double reserved_time = RESERVED_BUFFER_LENGTH + LIDAR_DEPTH_POINT_STACK_INTERVAL * 2;
+        const double buffer_seconds =
+            input_mode_ == InputMode::Realtime ? REALTIME_LIDAR_BUFFER_SECONDS : RESERVED_BUFFER_LENGTH;
+        const double reserved_time = buffer_seconds + LIDAR_DEPTH_POINT_STACK_INTERVAL * 2;
         while (fabs(lidar_point_buffer_.back().time - lidar_point_buffer_.front().time) > reserved_time) {
             lidar_point_buffer_.pop_front();
         }
@@ -214,20 +311,22 @@ bool LVIO::addNewPointCloud(PointCloudCustomPtr pointcloud) {
     return true;
 }
 
-bool LVIO::canAddData() {
+bool LVIO::canAddData(size_t lidar_queue_limit) {
     // Buffer容量为空则可以继续加入数据, 注意考虑IMU数据需要超前, 注意点云数据的累积处理
     std::scoped_lock lock(visual_frame_buffer_mutex_, lidar_frame_buffer_mutex_);
     return (visual_frame_buffer_.size() < reserved_buffer_counts_) &&
-           (lidar_frame_buffer_.size() < reserved_buffer_counts_);
+           (lidar_frame_buffer_.size() < (lidar_queue_limit ? lidar_queue_limit : reserved_buffer_counts_));
 }
 
 bool LVIO::isBufferEmpty() {
+    std::scoped_lock lock(imu_buffer_mutex_, visual_frame_buffer_mutex_, lidar_frame_buffer_mutex_);
     return imu_buffer_.empty() || (is_use_visual_ && visual_frame_buffer_.empty()) ||
            (is_use_lidar_ && lidar_frame_buffer_.empty());
 }
 
 void LVIO::setFinished() {
     is_finished_ = true;
+    fusion_thread_.join();
 
     if (is_use_visualization_) {
         // 结束绘图线程
@@ -240,9 +339,6 @@ void LVIO::setFinished() {
             lidar_viewer_thread_.join();
         }
     }
-    task_group_.wait();
-    fusion_thread_.join();
-
     if (is_use_visual_ && (optimize_estimate_cam_extrinsic_ || optimize_estimate_cam_td_)) {
         Quaterniond q_b_c = Rotation::matrix2quaternion(pose_b_c_.R);
         Vector3d t_b_c    = pose_b_c_.t;
@@ -280,45 +376,63 @@ void LVIO::runFusion() {
     LOGI << "Fusion thread is started";
     while (!is_finished_) {
         int visual_result = -1;
-        if ((lviostate_ == LVIO_INITIALIZING)) {
+        double stationary_tick = 0.0;
+        if (lviostate_ == LVIO_INITIALIZING && !vins_initializer_) {
             // 初始化需要IMU数据有效
-            while (!is_finished_ && imu_buffer_.empty()) {
-                usleep(WAITING_DELAY_IN_US);
+            for (; !is_finished_; usleep(WAITING_DELAY_IN_US)) {
+                Lock lock(imu_buffer_mutex_);
+                if (!imu_buffer_.empty()) {
+                    break;
+                }
             }
         } else {
             // 以视觉为主
             if (is_use_visual_) {
                 // 等待图像数据
-                while (!is_finished_ && visual_frame_buffer_.empty()) {
-                    usleep(WAITING_DELAY_IN_US);
-                }
-
-                // 取最新的关键帧
-                if (!is_finished_) {
-                    Lock lock(visual_frame_buffer_mutex_);
-                    visual_frame = visual_frame_buffer_.front();
-                    visual_frame_buffer_.pop();
+                for (; !is_finished_; usleep(WAITING_DELAY_IN_US)) {
+                    {
+                        Lock lock(visual_frame_buffer_mutex_);
+                        if (!visual_frame_buffer_.empty()) {
+                            visual_frame = visual_frame_buffer_.front();
+                            visual_frame_buffer_.pop();
+                            break;
+                        }
+                    }
+                    if (stationary_updates_ && lviostate_ == LVIO_NORMAL &&
+                        !timelist_.empty() && !ins_window_.empty()) {
+                        Lock lock(imu_buffer_mutex_);
+                        if (!imu_buffer_.empty()) {
+                            // Leave time for a camera message that is still in transit.
+                            const double candidate = imu_buffer_.back().time - 0.18;
+                            if (candidate >= timelist_.back() + stationary_update_period_ &&
+                                candidate >= ins_window_.back().first.time + 0.08) {
+                                stationary_tick = candidate;
+                                break;
+                            }
+                        }
+                    }
                 }
             } else if (is_use_lidar_) {
                 // 等待雷达数据
-                while (!is_finished_ && lidar_frame_buffer_.empty()) {
-                    usleep(WAITING_DELAY_IN_US);
-                }
-
-                // 取最新的关键帧
-                if (!is_finished_) {
+                for (; !is_finished_; usleep(WAITING_DELAY_IN_US)) {
                     Lock lock(lidar_frame_buffer_mutex_);
-                    lidar_frame = lidar_frame_buffer_.front();
-                    lidar_frame_buffer_.pop();
+                    if (!lidar_frame_buffer_.empty()) {
+                        lidar_frame = lidar_frame_buffer_.front();
+                        lidar_frame_buffer_.pop();
+                        break;
+                    }
                 }
             }
         }
         if (is_finished_) {
             break;
         }
-        if ((visual_frame_buffer_.size() > reserved_buffer_counts_) ||
-            (lidar_frame_buffer_.size() > reserved_buffer_counts_)) {
-            LOGI << "Buffer size: visual " << visual_frame_buffer_.size() << ", lidar " << lidar_frame_buffer_.size();
+        {
+            std::scoped_lock lock(visual_frame_buffer_mutex_, lidar_frame_buffer_mutex_);
+            if (visual_frame_buffer_.size() > reserved_buffer_counts_ ||
+                lidar_frame_buffer_.size() > reserved_buffer_counts_) {
+                LOGI << "Buffer size: visual " << visual_frame_buffer_.size() << ", lidar " << lidar_frame_buffer_.size();
+            }
         }
 
         // 在改变状态节点前等待处理完成
@@ -328,7 +442,16 @@ void LVIO::runFusion() {
         is_fusing_ = true;
 
         // 融合状态
-        if (lviostate_ == LVIO_INITIALIZING) {
+        if (stationary_tick > 0.0) {
+            doInsMechanization(stationary_tick + imudatadt_ * 2.0);
+            is_need_optimization = tryStationaryUpdate(stationary_tick);
+        } else if (vins_initializer_) {
+            if (visualInertialInitialization(visual_frame)) {
+                vins_initializer_.reset();
+                lviostate_ = LVIO_NORMAL;
+                is_need_optimization = true;
+            }
+        } else if (lviostate_ == LVIO_INITIALIZING) {
             // 移除过多的INS状态
             while (ins_window_.size() > MAXIMUM_INS_NUMBER) {
                 ins_window_.pop_front();
@@ -363,7 +486,17 @@ void LVIO::runFusion() {
                 // 视觉模式
 
                 // 视觉跟踪处理
-                visual_result = lvioVisualTrackingProcessing(visual_frame);
+                if (stationary_updates_ && lviostate_ == LVIO_NORMAL && !timelist_.empty() &&
+                    visual_frame->stamp() + td_b_c_ <= timelist_.back()) {
+                    LOGW << "Late image precedes latest fusion node at "
+                         << Logging::doubleData(visual_frame->stamp());
+                } else {
+                    visual_result = lvioVisualTrackingProcessing(visual_frame);
+                    if (stationary_attitude_check_ && lviostate_ == LVIO_NORMAL) {
+                        const auto episode = stationary_diagnostics_->monitor().episode();
+                        stationary_attitude_check_->observe(visual_frame->stamp(), episode, visual_frame->rawImage());
+                    }
+                }
                 if (visual_result == 1) {
 
                     // 在改变状态节点前等待处理完成
@@ -396,6 +529,8 @@ void LVIO::runFusion() {
 
                         is_need_optimization = true;
                     }
+                } else if (visual_result == 0 && stationary_updates_ && lviostate_ == LVIO_NORMAL) {
+                    is_need_optimization = tryStationaryUpdate(visual_frame->stamp());
                 }
 
             } else if (is_use_lidar_) {
@@ -404,11 +539,13 @@ void LVIO::runFusion() {
                 int result = lvioLidarProcessing(lidar_frame);
                 if (result == 1) {
                     // 合并非关键帧到上一关键帧构建点云地图
-                    auto last_keyframe = lidar_map_->keyframes().back();
-                    lidar_map_->mergeNonKeyframes(lidar_nonkeyframes_, last_keyframe);
-                    LOGI << "Accumulate " << lidar_nonkeyframes_.size() << " frames to "
-                         << Logging::doubleData(last_keyframe->stamp()) << " with "
-                         << last_keyframe->pointCloudMap()->size() << " points";
+                    if (!lidar_map_->keyframes().empty()) {
+                        auto last_keyframe = lidar_map_->keyframes().back();
+                        lidar_map_->mergeNonKeyframes(lidar_nonkeyframes_, last_keyframe);
+                        LOGI << "Accumulate " << lidar_nonkeyframes_.size() << " frames to "
+                             << Logging::doubleData(last_keyframe->stamp()) << " with "
+                             << last_keyframe->pointCloudMap()->size() << " points";
+                    }
                     lidar_nonkeyframes_.clear();
 
                     // 在改变状态节点前等待处理完成
@@ -446,7 +583,7 @@ void LVIO::runFusion() {
                 task_group_.run(
                     [this, &map_pointcloud, &last_last_map_pointcloud, &last_map_pointcloud, &clean_pointcloud]() {
                         // 当雷达有效时, 仅显示点云地图
-                        if (is_use_lidar_) {
+                        if (is_use_lidar_ && !lidar_map_->keyframes().empty()) {
                             // 更新点云地图
                             lidar_map_->addNewPointCloudToMap(map_pointcloud);
 
@@ -527,6 +664,11 @@ void LVIO::runFusion() {
             is_fusing_ = false;
         }
 
+        if (odometry_callback_ && lviostate_ == LVIO_NORMAL && !ins_window_.empty()) {
+            const auto &[imu, state] = ins_window_.back();
+            odometry_callback_(state, imu);
+        }
+
         if (report_visual_rate && visual_result >= 0) {
             const auto now = RateClock::now();
             if (rate_window_start == RateClock::time_point{}) {
@@ -545,6 +687,8 @@ void LVIO::runFusion() {
 
     } // while
 
+    // The final map task still references storage local to this fusion loop.
+    task_group_.wait();
     if (is_use_lidar_ && is_save_pointcloud_) {
         lidar_map_->saveMapPointCloud();
         if (is_use_visual_ && !rgb_pointcloud_map_->empty()) {
@@ -553,13 +697,37 @@ void LVIO::runFusion() {
         }
     }
 
+    if (vins_initializer_) {
+        LOGW << "Playback ended before visual-inertial initialization succeeded. Last state "
+             << vins_init::stageName(vins_initializer_->state());
+    }
     LOGI << "Fusion thread is exited";
 }
 
 bool LVIO::lvioOptimizationProcessing() {
 
     // 两次非线性优化并进行粗差剔除
+    const bool record = startup_diagnostics_ && startup_diagnostics_->active(timelist_.back());
+    IntegrationState before;
+    if (record) {
+        before = Preintegration::stateFromData(statedatalist_.back());
+    }
+    const auto solve_time = timelist_.back();
+    const auto log_episode = stationary_diagnostics_ ? stationary_diagnostics_->monitor().episode() : 0;
+    const auto log_duration = preintegrationlist_.empty() ? 0.0 : preintegrationlist_.back()->deltaTime();
+    jump_probe::event(solve_time, "optimization_begin", log_episode, 0, statedatalist_, log_duration, "before_ceres");
+    if (stationary_diagnostics_) {
+        stationary_diagnostics_->states(solve_time, "before", statedatalist_);
+    }
     optimizer_->optimization(timelist_, statedatalist_, preintegrationlist_);
+    jump_probe::event(solve_time, "optimization_end", log_episode, 0, statedatalist_, log_duration, "after_ceres");
+    if (stationary_diagnostics_) {
+        stationary_diagnostics_->states(solve_time, "after", statedatalist_);
+    }
+    if (record) {
+        startup_diagnostics_->backend(before, Preintegration::stateFromData(statedatalist_.back()),
+                                      optimizer_->startupLandmarks(), optimizer_->startupVisualFactors());
+    }
 
     if (is_use_visual_ && visual_map_->isWindowFull()) {
         // 移除所有窗口中间插入的非关键帧
@@ -688,14 +856,18 @@ bool LVIO::lvioLidarVisualization(LidarFrame::Ptr frame, PointCloudPtr map_point
     }
 
     // 当前帧点云
-    lidar_viewer_->updateCurrentPointCloud(frame->pointCloudWorld());
+    const auto cloud = frame->pointCloudWorld();
+    if (!cloud || cloud->empty()) {
+        return true;
+    }
+    lidar_viewer_->updateCurrentPointCloud(cloud);
 
     // 当前帧平面点
     PointCloudPtr plane_pointcloud = PointCloudPtr(new PointCloud);
     const auto &features           = frame->features();
-    for (size_t k = 0; k < features.size(); k++) {
-        if ((features[k]->featureType() == lidar::FEATURE_PLANE_BA) && !features[k]->isOutlier()) {
-            plane_pointcloud->push_back(frame->pointCloudWorld()->points[k]);
+    for (size_t k = 0; k < std::min(features.size(), cloud->size()); k++) {
+        if (features[k] && (features[k]->featureType() == lidar::FEATURE_PLANE_BA) && !features[k]->isOutlier()) {
+            plane_pointcloud->push_back(cloud->points[k]);
         }
     }
     lidar_viewer_->updatePlanePointCloud(plane_pointcloud);
@@ -767,7 +939,7 @@ int LVIO::lvioVisualTrackingProcessing(VisualFrame::Ptr frame) {
             pointcloud.clear();
 
             // 点云数据投影到参考帧, 在上一个关键帧后的时间进行计算
-            if (!lidar_point_buffer_.empty() && (lviostate_ == LVIO_NORMAL)) {
+            if (lviostate_ == LVIO_NORMAL) {
                 pointcloudStackForVisualTracking(frame, pointcloud);
             }
         }
@@ -786,19 +958,18 @@ bool LVIO::pointcloudStackForVisualTracking(const VisualFrame::Ptr frame, PointC
     double last_stamp = frame->stamp() - LIDAR_DEPTH_POINT_STACK_INTERVAL;
     double curr_stamp = frame->stamp();
 
-    while (!is_finished_) {
-        lidar_point_buffer_mutex_.lock();
-        auto point_stamp = lidar_point_buffer_.back().time;
-        lidar_point_buffer_mutex_.unlock();
-        if (point_stamp > curr_stamp) {
-            break;
-        }
-
-        usleep(WAITING_DELAY_IN_US);
-    }
-
-    // 点云数据加锁
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::duration<double>(lidar_frame_dt_);
     Lock lock(lidar_point_buffer_mutex_);
+    while (!is_finished_ && !lidar_point_buffer_.empty() && lidar_point_buffer_.back().time <= curr_stamp &&
+           (input_mode_ == InputMode::Offline || Clock::now() < deadline)) {
+        lock.unlock();
+        usleep(WAITING_DELAY_IN_US);
+        lock.lock();
+    }
+    if (lidar_point_buffer_.empty()) {
+        return false;
+    }
 
     // 移除过期的点云
     while (true) {
@@ -870,7 +1041,7 @@ int LVIO::lvioLidarProcessing(LidarFrame::Ptr frame) {
     lidar_map_->lidarFrameProcessing(ins_window_, pose_b_l_, frame);
 
     // 关键帧选择
-    bool is_keyframe = lidar_map_->keyframeSelection(frame);
+    bool is_keyframe = lidar_map_->keyframes().empty() || lidar_map_->keyframeSelection(frame);
 
     return is_keyframe ? 1 : 0;
 }
@@ -947,6 +1118,12 @@ void LVIO::doInsMechanization(double time) {
 
         MISC::insMechanization(integration_parameters_, imu_pre, imu_cur, state);
         ins_window_.push_back({imu_cur, state});
+        if (stationary_diagnostics_) {
+            stationary_diagnostics_->observe(imu_cur, state, integration_parameters_->gravity);
+        }
+        if (startup_diagnostics_) {
+            startup_diagnostics_->imu(integration_parameters_, imu_pre, imu_cur, state);
+        }
 
         // 保存定位结果
         write_state_buffer_.push_back(state);
@@ -1019,22 +1196,117 @@ void LVIO::addNewVisualFrameTimeNode(VisualFrame::Ptr frame) {
     addNewTimeNode(frametime, NODE_VISUAL);
 
     // 移除多余的预积分节点
+    if (stationary_updates_) {
+        markStationaryNode(frametime, false);
+    } else {
+        removeUnusedTimeNode();
+    }
+}
+
+bool LVIO::tryStationaryUpdate(double time) {
+    const auto &monitor = stationary_diagnostics_->monitor();
+    if (timelist_.empty() || ins_window_.empty() || time > ins_window_.back().first.time ||
+        !stationary::Recovery::due(time, timelist_.back(), monitor.episode(), monitor.confirmedSince(),
+                                  stationary_update_period_)) {
+        return false;
+    }
+    addNewTimeNode(time, NODE_IMU);
+    if (retain_auxiliary_nodes_ || condense_auxiliary_nodes_) {
+        stationary_auxiliary_nodes_.insert(statedatalist_.back().stable_id);
+        while (!stationary_auxiliary_nodes_.empty() &&
+               *stationary_auxiliary_nodes_.begin() < statedatalist_.front().stable_id) {
+            stationary_auxiliary_nodes_.erase(stationary_auxiliary_nodes_.begin());
+        }
+    }
+    markStationaryNode(time, true);
+    jump_probe::event(time, "auxiliary_inserted", monitor.episode(), stationary_anchor_id_,
+                      statedatalist_, preintegrationlist_.back()->deltaTime(), "confirmed_interval");
+    LOGI << "Stationary fusion time node at " << Logging::doubleData(time)
+         << ", episode " << monitor.episode();
+    return true;
+}
+
+void LVIO::markStationaryNode(double time, bool auxiliary) {
+    const auto &monitor = stationary_diagnostics_->monitor();
+    const auto episode = time >= monitor.confirmedSince() ? monitor.episode() : 0;
+    const auto latest_id = statedatalist_.back().stable_id;
+    if (episode) {
+        optimizer_->markStationaryState(latest_id, episode, stationary_diagnostics_->anchorPosition());
+        if (stationary_attitude_check_ && stationary_attitude_check_->verified(time, episode)) {
+            optimizer_->markStationaryAttitude(statedatalist_.back(), episode, monitor.statistics().gyro_mean);
+        }
+    }
+    // Register the new state before retiring its predecessor, so a valid
+    // same-episode factor on the right edge is included exactly once.
     removeUnusedTimeNode();
+    if (auxiliary && episode != stationary_auxiliary_episode_) {
+        if (preserve_stationary_boundaries_ && stationary_auxiliary_episode_ != 0) {
+            jump_probe::event(time, "boundary_preserved", episode, 0, statedatalist_,
+                              preintegrationlist_.back()->deltaTime(), "outgoing_anchor_and_terminal_retained");
+        } else {
+            removeIntermediateTimeNode(0.0, stationary_rolling_id_);
+            removeIntermediateTimeNode(0.0, stationary_anchor_id_);
+        }
+        stationary_rolling_id_ = 0;
+        stationary_anchor_id_ = 0;
+        stationary_auxiliary_episode_ = episode;
+    }
+    if (episode && episode == stationary_auxiliary_episode_) {
+        // Keep the first auxiliary state as a relative anchor and roll only the endpoint.
+        // Temporary nodes own no visual or LiDAR observations.
+        removeIntermediateTimeNode(0.0, stationary_rolling_id_);
+        stationary_rolling_id_ = 0;
+        if (auxiliary) {
+            const auto live_anchor = std::any_of(statedatalist_.begin(), statedatalist_.end(),
+                [this](const auto &state) { return state.stable_id == stationary_anchor_id_; });
+            if (!live_anchor) {
+                stationary_anchor_id_ = latest_id;
+                jump_probe::event(time, "anchor_created", episode, stationary_anchor_id_,
+                                  statedatalist_, preintegrationlist_.back()->deltaTime(), "new_stationary_episode");
+            } else {
+                stationary_rolling_id_ = latest_id;
+            }
+        }
+    }
 }
 
 bool LVIO::removeUnusedTimeNode() {
-    if (unused_time_node_ == 0) {
+    const bool removed = removeIntermediateTimeNode(unused_time_node_);
+    if (removed) {
+        unused_time_node_ = 0.0;
+    }
+    return removed;
+}
+
+bool LVIO::removeIntermediateTimeNode(double time, std::uint64_t id) {
+    int index = -1;
+    if (id != 0) {
+        const auto position = std::find_if(statedatalist_.begin(), statedatalist_.end(),
+            [id](const auto &state) { return state.stable_id == id; });
+        if (position != statedatalist_.end()) {
+            index = static_cast<int>(std::distance(statedatalist_.begin(), position));
+        }
+    } else if (time != 0.0) {
+        index = optimizer_->getStateDataIndex(timelist_, time);
+    }
+    if (index <= 0 || static_cast<size_t>(index) >= preintegrationlist_.size()) {
         return false;
     }
 
-    // 移除多余的节点
-    int index = optimizer_->getStateDataIndex(timelist_, unused_time_node_);
-
-    // Exception
-    if (index < 0) {
+    time = timelist_[index];
+    const auto removed_id = statedatalist_[index].stable_id;
+    const bool auxiliary = stationary_auxiliary_nodes_.count(removed_id);
+    if (retain_auxiliary_nodes_ && auxiliary) {
         return false;
     }
-
+    if (condense_auxiliary_nodes_ &&
+        !optimizer_->prepareStationaryRetirement(statedatalist_, preintegrationlist_, index, auxiliary)) {
+        return false;
+    }
+    if (!optimizer_->eraseIntermediateState(statedatalist_, index)) {
+        LOGW << "Retain a time node referenced by the marginalization prior at " << Logging::doubleData(time);
+        return false;
+    }
     auto first_preintegration  = preintegrationlist_[index - 1];
     auto second_preintegration = preintegrationlist_[index];
     auto imu_buffer            = second_preintegration->imuBuffer();
@@ -1047,10 +1319,14 @@ bool LVIO::removeUnusedTimeNode() {
     // 移除时间节点, 以及后一个预积分
     preintegrationlist_.erase(preintegrationlist_.begin() + index);
     timelist_.erase(timelist_.begin() + index);
-    statedatalist_.erase(statedatalist_.begin() + index);
 
-    LOGI << "Remove unused time node " << Logging::doubleData(unused_time_node_);
-    unused_time_node_ = 0;
+    optimizer_->forgetStationaryState(removed_id);
+    stationary_auxiliary_nodes_.erase(removed_id);
+    jump_probe::event(timelist_.back(), "intermediate_deleted", stationary_diagnostics_ ? stationary_diagnostics_->monitor().episode() : 0,
+                      0, statedatalist_, first_preintegration->deltaTime(),
+                      optimizer_->stationaryEdgeCondensed(statedatalist_[index - 1], statedatalist_[index])
+                          ? "schur_bridge" : "raw_imu_merge", removed_id);
+    LOGI << "Remove unused time node " << Logging::doubleData(time);
 
     return true;
 }
@@ -1276,7 +1552,7 @@ bool LVIO::removeNonKeyFrame() {
         visual_frame->resetKeyFrame();
         visual_map_->removeKeyFrame(visual_frame, false);
 
-        if (is_use_lidar_) {
+        if (is_use_lidar_ && !lidar_map_->keyframes().empty()) {
             // 同时移除雷达帧
 
             auto lidar_frame = lidar_map_->keyframes().back();
@@ -1287,6 +1563,106 @@ bool LVIO::removeNonKeyFrame() {
         }
     }
 
+    return true;
+}
+
+bool LVIO::visualInertialInitialization(const VisualFrame::Ptr &frame) {
+    frame->setTimeDelay(td_b_c_);
+    frame->setStamp(frame->stamp() + td_b_c_);
+    if (!waitImuAddToInsWindow(frame->stamp())) {
+        return false;
+    }
+    // Preserve samples for the whole SfM window. Keep the queues bounded while waiting for motion.
+    const double prior_history = vins_initializer_->usesMultiWindowPrior() ? 4.0 : 0.9;
+    const double keep_after = std::min(frame->stamp() - 2., vins_initializer_->oldestTime() - prior_history);
+    while (ins_window_.size() > 2 &&
+           ins_window_[1].first.time < std::max(frame->stamp() - RESERVED_BUFFER_LENGTH, keep_after)) {
+        ins_window_.pop_front();
+    }
+    if (is_use_lidar_) {
+        Lock lock(lidar_frame_buffer_mutex_);
+        while (!lidar_frame_buffer_.empty() &&
+               lidar_frame_buffer_.front()->endTime() + td_b_l_ < frame->stamp() - REALTIME_LIDAR_BUFFER_SECONDS) {
+            lidar_frame_buffer_.pop();
+        }
+        if (vins_initializer_->usesLidarScale()) {
+            auto scans = lidar_frame_buffer_;
+            std::optional<vins_init::TimedLidarScan> completed;
+            while (!scans.empty() && scans.front()->endTime() + td_b_l_ <= frame->stamp()) {
+                auto scan = scans.front();
+                const double center = 0.5 * (scan->startTime() + scan->endTime()) + td_b_l_;
+                completed = vins_init::TimedLidarScan{center, scan};
+                scans.pop();
+            }
+            if (completed && frame->stamp() - completed->time < 0.22) {
+                vins_initializer_->setLidarScan(*completed, pose_b_l_);
+            }
+        }
+    }
+    if (ins_window_.size() < 2 || ins_window_.front().first.time > frame->stamp() ||
+        ins_window_.back().first.time <= frame->stamp()) {
+        return false;
+    }
+
+    vins_init::Initializer::Result result;
+    if (!vins_initializer_->process(frame, pose_b_c_, integration_parameters_, ins_window_, result)) {
+        return false;
+    }
+    visual::VisualMap staged_map(visual_map_->windowSize());
+    decltype(statedatalist_) staged_states;
+    decltype(timelist_) staged_times;
+    decltype(preintegrationlist_) staged_intervals(result.intervals.begin(), result.intervals.end());
+    for (size_t i = 0; i < result.states.size(); ++i) {
+        auto &state = result.states[i];
+        auto &keyframe = result.frames[i];
+        keyframe->setKeyFrame(visual::KEYFRAME_NORMAL);
+        staged_map.insertKeyFrame(keyframe);
+        staged_states.emplace_back(Preintegration::stateToData(state));
+        staged_times.push_back(state.time);
+    }
+    try {
+        tracking_->startFromInitializedFrame(result.frames.back());
+    } catch (const cv::Exception &error) {
+        LOGE << "Initialization handoff unable to prepare tracker: " << error.what();
+        return false;
+    }
+    visual_map_->swapInitialization(staged_map);
+    statedatalist_.swap(staged_states);
+    timelist_.swap(staged_times);
+    preintegrationlist_.swap(staged_intervals);
+    for (const auto &state : result.states) {
+        MISC::redoInsMechanization(integration_parameters_, state, ins_window_.size(), ins_window_);
+    }
+    if (initialization_uses_map_) {
+        optimizer_->constructInitializationPrior(statedatalist_.front(), result.gyro_prior,
+                                                 initialization_accel_prior_, result.gyro_prior_std,
+                                                 result.static_body_gravity, result.static_gravity_std);
+    } else {
+        optimizer_->constructPrior(statedatalist_.front(), false);
+    }
+    start_time_ = result.states.back().time;
+    if (startup_diagnostics_) {
+        startup_diagnostics_->arm(start_time_, ins_window_.back().second);
+    }
+    if (is_use_lidar_) {
+        Lock lock(lidar_frame_buffer_mutex_);
+        while (!lidar_frame_buffer_.empty() &&
+               lidar_frame_buffer_.front()->startTime() + td_b_l_ <= result.states.front().time) {
+            lidar_frame_buffer_.pop();
+        }
+        lock.unlock();
+        accumulateDynamicPointcloud(result.states.back().time);
+    }
+    for (const auto &[imu, state] : ins_window_) {
+        if (imu.time > result.states.front().time) {
+            writeStateResult(state);
+        }
+    }
+    const auto &initial = result.states.front();
+    LOGI << "VINS initialization accepted window " << Logging::doubleData(initial.time) << " to "
+         << Logging::doubleData(result.states.back().time) << " with " << result.landmarks
+         << " landmarks, initial RPY(deg) " << Rotation::quaternion2euler(initial.q).transpose() * R2D
+         << ", initial velocity(m/s) " << initial.v.transpose();
     return true;
 }
 
@@ -1324,6 +1700,18 @@ bool LVIO::lvioInitialization(double last_time, double current_time) {
             attitude[0] = -asin(fb[1] / integration_parameters_->gravity.z());
             attitude[1] = asin(fb[0] / integration_parameters_->gravity.z());
 
+            if (legacy_multi_window_prior_) {
+                const auto coarse = vins_init::coarseImuPrior(ins_window_, current_time,
+                    integration_parameters_->gravity.norm(), initialization_gyro_prior_);
+                if (coarse.windows >= 2) {
+                    bg = coarse.gyro;
+                    attitude[0] = std::atan2(-coarse.accel.y(), -coarse.accel.z());
+                    attitude[1] = std::atan2(coarse.accel.x(), std::hypot(coarse.accel.y(), coarse.accel.z()));
+                }
+                LOGI << "INIT_LEGACY_COARSE windows=" << coarse.windows
+                     << " aggregate=" << (coarse.windows >= 2) << " bg=" << bg.transpose()
+                     << " roll_pitch_deg=" << attitude[0] * R2D << " " << attitude[1] * R2D;
+            }
             LOGI << "Zero velocity get gyroscope bias " << bg.transpose() * 3600 * R2D << ", roll " << attitude[0] * R2D
                  << ", pitch " << attitude[1] * R2D;
             is_has_zero_velocity = true;
@@ -1370,14 +1758,9 @@ bool LVIO::lvioInitialization(double last_time, double current_time) {
     if (!is_initialized) {
         if (is_use_visual_) {
             // 移除无效的图像数据
-            VisualFrame::Ptr frame;
-            while (!is_finished_ && !visual_frame_buffer_.empty()) {
-                visual_frame_buffer_mutex_.lock();
-                frame = visual_frame_buffer_.front();
-                visual_frame_buffer_mutex_.unlock();
-                if (frame->stamp() > current_time) {
-                    break;
-                }
+            Lock lock(visual_frame_buffer_mutex_);
+            while (!is_finished_ && !visual_frame_buffer_.empty() &&
+                   visual_frame_buffer_.front()->stamp() <= current_time) {
                 visual_frame_buffer_.pop();
             }
         }
@@ -1397,9 +1780,12 @@ bool LVIO::lvioInitialization(double last_time, double current_time) {
         return false;
     }
 
-    if (is_use_lidar_ && lidar_frame_buffer_.empty()) {
-        LOGW << "Lidar frame is not ready at " << Logging::doubleData(current_time);
-        return false;
+    if (is_use_lidar_) {
+        Lock lock(lidar_frame_buffer_mutex_);
+        if (lidar_frame_buffer_.empty()) {
+            LOGW << "Lidar frame is not ready at " << Logging::doubleData(current_time);
+            return false;
+        }
     }
 
     // 初始状态, 从上一秒开始
@@ -1452,29 +1838,18 @@ bool LVIO::lvioInitialization(double last_time, double current_time) {
         // 同步图像数据, 必须有图像数据
 
         // 等待图像数据有效
-        VisualFrame::Ptr frame;
-        while (!is_finished_) {
-            visual_frame_buffer_mutex_.lock();
-            frame = visual_frame_buffer_.back();
-            visual_frame_buffer_mutex_.unlock();
-            // 确保当前节点与最新视觉节点大于10ms, 需考虑时延
-            double image_stamp = frame->stamp() + td_b_c_;
-            if ((image_stamp - current_time) > 0.01) {
-                break;
-            }
-
+        Lock lock(visual_frame_buffer_mutex_);
+        const double first_image_time = current_time + 0.01 - td_b_c_;
+        while (!is_finished_ &&
+               (visual_frame_buffer_.empty() || visual_frame_buffer_.back()->stamp() <= first_image_time)) {
+            lock.unlock();
             usleep(WAITING_DELAY_IN_US);
+            lock.lock();
         }
 
         // 同步到当前时刻
-        while (!is_finished_) {
-            visual_frame_buffer_mutex_.lock();
-            frame = visual_frame_buffer_.front();
-            visual_frame_buffer_mutex_.unlock();
-            double image_stamp = frame->stamp() + td_b_c_;
-            if ((image_stamp - current_time) > 0.01) {
-                break;
-            }
+        while (!is_finished_ && !visual_frame_buffer_.empty() &&
+               visual_frame_buffer_.front()->stamp() <= first_image_time) {
             visual_frame_buffer_.pop();
         }
     }
@@ -1485,7 +1860,7 @@ bool LVIO::lvioInitialization(double last_time, double current_time) {
         accumulateDynamicPointcloud(current_time);
 
         // 可视化地图点云
-        if (is_use_visualization_) {
+        if (is_use_visualization_ && !lidar_map_->keyframes().empty()) {
             lidar_viewer_->updateMapPointCloud(lidar_map_->keyframes().back()->pointCloudWorld());
         }
     }
@@ -1532,14 +1907,16 @@ void LVIO::accumulateStationaryPointcloud(const IntegrationState &state, double 
 
 bool LVIO::accumulateDynamicPointcloud(double end_time) {
     // 确保雷达数据有效
-    LidarFrame::Ptr latest_frame;
     int wait_cnts = 0;
     while (!is_finished_) {
-        lidar_frame_buffer_mutex_.lock();
-        latest_frame = lidar_frame_buffer_.back();
-        lidar_frame_buffer_mutex_.unlock();
-        if (latest_frame->stamp() > end_time) {
-            break;
+        {
+            Lock lock(lidar_frame_buffer_mutex_);
+            if (!lidar_frame_buffer_.empty() && lidar_frame_buffer_.back()->stamp() > end_time) {
+                break;
+            }
+            if (input_mode_ == InputMode::Realtime && lidar_frame_buffer_.empty()) {
+                break;
+            }
         }
 
         usleep(WAITING_DELAY_IN_US);
@@ -1624,30 +2001,25 @@ bool LVIO::accumulateDynamicPointcloud(double end_time) {
 }
 
 bool LVIO::interpolatePixelColor(const cv::Mat &image, const cv::Point2f &pixel, vector<float> &rgb) {
-    float u_ref = pixel.x;
-    float v_ref = pixel.y;
-    int u_ref_i = floorf(u_ref);
-    int v_ref_i = floorf(v_ref);
+    // Bilinear interpolation requires the right and lower neighbors in the decoded image.
+    if (image.type() != CV_8UC3 || !(pixel.x >= 0 && pixel.y >= 0 &&
+                                    pixel.x < image.cols - 1 && pixel.y < image.rows - 1)) {
+        return false;
+    }
 
-    float subpix_u_ref = (u_ref - u_ref_i);
-    float subpix_v_ref = (v_ref - v_ref_i);
-
-    float w_ref_tl = (1.0 - subpix_u_ref) * (1.0 - subpix_v_ref);
-    float w_ref_tr = subpix_u_ref * (1.0 - subpix_v_ref);
-    float w_ref_bl = (1.0 - subpix_u_ref) * subpix_v_ref;
-    float w_ref_br = subpix_u_ref * subpix_v_ref;
-
-    int width        = image.cols;
-    uint8_t *img_ptr = (uint8_t *) image.data + (v_ref_i * width + u_ref_i) * 3;
+    const int x = static_cast<int>(pixel.x);
+    const int y = static_cast<int>(pixel.y);
+    const float dx = pixel.x - x;
+    const float dy = pixel.y - y;
+    const auto *top = image.ptr<cv::Vec3b>(y);
+    const auto *bottom = image.ptr<cv::Vec3b>(y + 1);
 
     rgb.resize(3);
-    rgb[2] = w_ref_tl * img_ptr[0] + w_ref_tr * img_ptr[0 + 3] + w_ref_bl * img_ptr[width * 3] +
-             w_ref_br * img_ptr[width * 3 + 0 + 3];
-    rgb[1] = w_ref_tl * img_ptr[1] + w_ref_tr * img_ptr[1 + 3] + w_ref_bl * img_ptr[1 + width * 3] +
-             w_ref_br * img_ptr[width * 3 + 1 + 3];
-    rgb[0] = w_ref_tl * img_ptr[2] + w_ref_tr * img_ptr[2 + 3] + w_ref_bl * img_ptr[2 + width * 3] +
-             w_ref_br * img_ptr[width * 3 + 2 + 3];
-
+    for (int channel = 0; channel < 3; ++channel) {
+        const float upper = (1.0f - dx) * top[x][channel] + dx * top[x + 1][channel];
+        const float lower = (1.0f - dx) * bottom[x][channel] + dx * bottom[x + 1][channel];
+        rgb[2 - channel] = (1.0f - dy) * upper + dy * lower;
+    }
     return true;
 }
 

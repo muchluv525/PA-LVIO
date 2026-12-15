@@ -50,15 +50,30 @@ VisualMapPoint::Ptr VisualMapPoint::createMapPoint(std::shared_ptr<VisualFrame> 
 }
 
 void VisualMapPoint::addObservation(const VisualFeature::Ptr &feature) {
+    if (tracking_only_) {
+        // The frontend only needs the latest match to compute parallax.
+        observations_.clear();
+        observations_.push_back(feature);
+        return;
+    }
     observations_.push_back(feature);
     feature_points_.push_back(feature->keyPoint());
     observed_times_++;
 }
 
+void VisualMapPoint::retainForTracking(const std::shared_ptr<VisualFrame> &frame, const cv::Point2f &keypoint,
+                                       double depth) {
+    setReferenceFrame(frame, pos_, keypoint, depth, MAPPOINT_TRIANGULATED);
+    tracking_only_ = true;
+    observations_.clear();
+    feature_points_.clear();
+    farthest_keyframe_.reset();
+}
+
 void VisualMapPoint::setReferenceFrame(const std::shared_ptr<VisualFrame> &frame, Vector3d pos, cv::Point2f keypoint,
                                        double depth, MapPointType type) {
     depth_ = depth;
-    if (depth_ < 1.0) {
+    if (depth_ < NEAREST_DEPTH) {
         depth_ = DEFAULT_DEPTH;
     }
     lidar_depth_ = depth_;

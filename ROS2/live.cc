@@ -3,9 +3,11 @@
 #include "lidar/livox_packet.h"
 #include "lvio/lvio.h"
 #include "sensor_input.h"
+#include "replay_view.h"
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <livox_ros_driver2/msg/custom_msg.hpp>
+#include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <opencv2/imgproc.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -14,6 +16,7 @@
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <yaml-cpp/yaml.h>
 
+#include <cmath>
 #include <csignal>
 #include <ctime>
 #include <filesystem>
@@ -30,6 +33,7 @@ using CompressedImage = sensor_msgs::msg::CompressedImage;
 using Image = sensor_msgs::msg::Image;
 using Imu = sensor_msgs::msg::Imu;
 using LivoxPacket = livox_ros_driver2::msg::CustomMsg;
+using Odometry = nav_msgs::msg::Odometry;
 using pa_lvio_ros2::decodeCompressedImage;
 using pa_lvio_ros2::imuSample;
 using pa_lvio_ros2::sensorTime;
@@ -40,109 +44,8 @@ void stop(int) {
     stopping = 1;
 }
 
-// LVIO invokes the update callbacks on its fusion thread. The adapters publish the
-// selected views directly, so they do not need their own worker loops.
-class LiveView final : public lidar::LidarViewer, public visual::VisualDrawer {
-public:
-    LiveView(rclcpp::Node &node, bool use_lidar)
-        : node_(node), use_lidar_(use_lidar) {
-        pose_ = node_.create_publisher<geometry_msgs::msg::PoseStamped>("/pa_lvio/pose", 1);
-        path_ = node_.create_publisher<nav_msgs::msg::Path>("/pa_lvio/path", 1);
-        const auto display_qos = rclcpp::SensorDataQoS().keep_last(1);
-        cloud_ = node_.create_publisher<sensor_msgs::msg::PointCloud2>("/pa_lvio/cloud", display_qos);
-    }
-
-    void run() override {}
-    void setFinished() override {}
-    void updateMapPointCloud(PointCloudPtr) override {}
-    bool wantsRGBMap() const override { return false; }
-    void updateRGBMapPointCloud(RGBPointCloudPtr) override {}
-    void updatePlanePointCloud(PointCloudPtr) override {}
-    void updateCurrentMappoints(vector<Vector3d>) override {}
-    void updateNewFixedMappoints(vector<Vector3d>) override {}
-    bool wantsTrackingImage() const override { return false; }
-    void updateTrackedMapPoints(vector<cv::Point2f>, vector<cv::Point2f>, vector<visual::MapPointType>) override {}
-    void updateTrackedRefPoints(vector<cv::Point2f>, vector<cv::Point2f>) override {}
-    void updateFrame(visual::VisualFrame::Ptr) override {}
-
-    void updateMap(const Pose &pose) override {
-        if (!use_lidar_) {
-            updateCurrentPose(pose);
-        }
-    }
-
-    void updateCurrentPose(const Pose &pose) override {
-        geometry_msgs::msg::PoseStamped message;
-        message.header = header("pa_lvio_world");
-        const auto position = output_frame::frdToFluPosition(pose.t);
-        message.pose.position.x = position.x();
-        message.pose.position.y = position.y();
-        message.pose.position.z = position.z();
-        const auto rotation = output_frame::frdToFluOrientation(Eigen::Quaterniond(pose.R));
-        message.pose.orientation.x = rotation.x();
-        message.pose.orientation.y = rotation.y();
-        message.pose.orientation.z = rotation.z();
-        message.pose.orientation.w = rotation.w();
-        pose_->publish(message);
-
-        const auto now = Clock::now();
-        if (now - last_path_ >= 500ms) {
-            last_path_ = now;
-            if (history_.poses.size() == 4000) {
-                history_.poses.erase(history_.poses.begin());
-            }
-            history_.header = message.header;
-            history_.poses.push_back(message);
-            if (path_->get_subscription_count() > 0) {
-                path_->publish(history_);
-            }
-        }
-    }
-
-    void updateCurrentPointCloud(PointCloudPtr points) override {
-        const auto now = Clock::now();
-        if (!points || points->empty() || now - last_cloud_ < 200ms || cloud_->get_subscription_count() == 0) {
-            return;
-        }
-        last_cloud_ = now;
-        sensor_msgs::msg::PointCloud2 message;
-        message.header = header("pa_lvio_world");
-        sensor_msgs::PointCloud2Modifier builder(message);
-        using Field = sensor_msgs::msg::PointField;
-        builder.setPointCloud2Fields(4, "x", 1, Field::FLOAT32, "y", 1, Field::FLOAT32,
-                                     "z", 1, Field::FLOAT32, "intensity", 1, Field::FLOAT32);
-        builder.resize(points->size());
-        sensor_msgs::PointCloud2Iterator<float> x(message, "x"), y(message, "y"), z(message, "z");
-        sensor_msgs::PointCloud2Iterator<float> intensity(message, "intensity");
-        for (const auto &point : points->points) {
-            *x = point.x;
-            *y = -point.y;
-            *z = -point.z;
-            *intensity = point.intensity;
-            ++x;
-            ++y;
-            ++z;
-            ++intensity;
-        }
-        cloud_->publish(std::move(message));
-    }
-
-private:
-    std_msgs::msg::Header header(const char *frame) {
-        std_msgs::msg::Header message;
-        message.stamp = node_.now();
-        message.frame_id = frame;
-        return message;
-    }
-
-    rclcpp::Node &node_;
-    bool use_lidar_;
-    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_;
-    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_;
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_;
-    nav_msgs::msg::Path history_;
-    Clock::time_point last_path_{}, last_cloud_{};
-};
+using pa_lvio_ros2::LiveView;
+using pa_lvio_ros2::odometryPublisher;
 
 class LiveInput {
 public:
@@ -200,7 +103,7 @@ private:
 
     void onImage(const Image &message) {
         const auto stamp = sensorTime(message.header.stamp);
-        if (stamp <= previous_image_ || !lvio_.canAddData()) {
+        if (stamp <= previous_image_) {
             return;
         }
         const bool rgb = message.encoding == "rgb8";
@@ -234,7 +137,7 @@ private:
     void onCompressedImage(const CompressedImage &message) {
         ++images_received_;
         const auto stamp = sensorTime(message.header.stamp);
-        if (stamp <= previous_image_ || !lvio_.canAddData()) {
+        if (stamp <= previous_image_) {
             return;
         }
         const auto start = Clock::now();
@@ -277,7 +180,7 @@ private:
 
     void onLidar(const LivoxPacket &message) {
         const auto stamp = sensorTime(message.header.stamp);
-        if (stamp <= previous_lidar_ || !lvio_.canAddData()) {
+        if (stamp <= previous_lidar_) {
             return;
         }
         PointCloudCustomPtr raw(new PointCloudCustom);
@@ -344,11 +247,12 @@ int main(int argc, char **argv) {
         auto node = std::make_shared<rclcpp::Node>("pa_lvio");
         std::shared_ptr<LiveView> view;
         if (config["is_use_visualization"].as<bool>()) {
-            view = std::make_shared<LiveView>(*node, use_lidar);
+            view = std::make_shared<LiveView>(*node, use_lidar, use_visual);
         }
 
         Logging::initialization(false, true, (output / "lvio.log").string());
-        LVIO lvio(argv[1], output.string(), view, view, LVIO::TrajectoryFrame::FLU);
+        LVIO lvio(argv[1], output.string(), view, view, LVIO::TrajectoryFrame::FLU, odometryPublisher(*node),
+                  LVIO::InputMode::Realtime);
         if (!lvio.isRunning()) {
             throw std::runtime_error("Failed to initialize PA-LVIO");
         }

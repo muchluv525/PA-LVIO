@@ -19,6 +19,7 @@
  */
 
 #include "preintegration/preintegration_normal.h"
+#include <atomic>
 
 PreintegrationNormal::PreintegrationNormal(const std::shared_ptr<const IntegrationParameters> parameters, const IMU &imu0,
                                            IntegrationState state)
@@ -146,7 +147,9 @@ vector<int> PreintegrationNormal::numBlocksParameters() {
 }
 
 IntegrationStateData PreintegrationNormal::stateToData(const IntegrationState &state) {
+    static std::atomic<std::uint64_t> next_id{1};
     IntegrationStateData data;
+    data.stable_id = next_id.fetch_add(1, std::memory_order_relaxed);
     PreintegrationBase::stateToData(state, data);
     return data;
 }

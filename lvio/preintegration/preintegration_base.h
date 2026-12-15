@@ -44,6 +44,17 @@ public:
         return delta_state_;
     }
 
+    // Normal preintegration error state: position, velocity, rotation, gyro bias, accel bias.
+    Eigen::Matrix3d gyroBiasJacobian() const {
+        return jacobian_.block<3, 3>(6, 9);
+    }
+    Eigen::Matrix<double, 9, 6> initializationMotionJacobian() const {
+        return jacobian_.block<9, 6>(0, 9);
+    }
+    Eigen::Matrix<double, 9, 9> initializationMotionCovariance() const {
+        return covariance_.topLeftCorner<9, 9>();
+    }
+    const Eigen::MatrixXd &auditCovariance() const { return covariance_; }
     double deltaTime() const {
         return delta_time_;
     }

@@ -23,6 +23,7 @@
 
 #include <Eigen/Geometry>
 #include <vector>
+#include <cstdint>
 
 using Eigen::Matrix3d;
 using Eigen::Quaterniond;
@@ -49,6 +50,7 @@ typedef struct IntegrationStateData {
     // mix parameters
     // vel + bias : 3 + 6 = 9
     double mix[9];
+    std::uint64_t stable_id{0};
 } IntegrationStateData;
 
 typedef struct IntegrationParameters {

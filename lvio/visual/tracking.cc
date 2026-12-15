@@ -24,6 +24,7 @@
 #include "common/rotation.h"
 #include "common/timecost.h"
 
+#include <algorithm>
 #include <cmath>
 #include <tbb/tbb.h>
 #include <yaml-cpp/yaml.h>
@@ -61,8 +62,7 @@ Tracking::Tracking(Camera::Ptr camera, VisualMap::Ptr map, VisualDrawer::Ptr dra
     track_aiding_source_ = config["visual"]["track_aiding_source"].as<int>();
     resolution           = config["visual"]["resolution"].as<vector<double>>();
 
-    is_use_visualization_   = config["is_use_visualization"].as<bool>() &&
-                              visual_drawer_ && visual_drawer_->wantsTrackingImage();
+    is_use_visualization_  = config["is_use_visualization"].as<bool>() && visual_drawer_;
     reprojection_error_std_ = config["optimizer"]["optimize_reprojection_std"].as<double>();
 
     // 直方图均衡化
@@ -110,6 +110,7 @@ bool Tracking::preprocessing(VisualFrame::Ptr frame) {
 TrackState Tracking::track(VisualFrame::Ptr frame, PointCloud &pointcloud) {
 
     TrackState track_state = TRACK_PASSED;
+    show_tracking_ = is_use_visualization_ && visual_drawer_->wantsTrackingImage();
 
     // 预处理
     if (!preprocessing(frame)) {
@@ -213,6 +214,18 @@ TrackState Tracking::track(VisualFrame::Ptr frame, PointCloud &pointcloud) {
     return track_state;
 }
 
+void Tracking::startFromInitializedFrame(const VisualFrame::Ptr &frame) {
+    pts2d_new_.clear();
+    pts2d_ref_.clear();
+    pts2d_ref_frame_.clear();
+    velocity_ref_.clear();
+    preprocessing(frame);
+    frame_ref_ = frame;
+    last_keyframe_ = frame;
+    is_initializing_ = false;
+    featuresDetection(true);
+}
+
 void Tracking::makeNewFrame(int state) {
     // 插入关键帧
     frame_cur_->setKeyFrame(state);
@@ -259,7 +272,9 @@ keyFrameState Tracking::checkKeyFrameSate() {
     if ((keyframe_state == KEYFRAME_REMOVE_OLDEST) || (keyframe_state == KEYFRAME_NORMAL)) {
         for (auto &mappoint : tracked_mappoint_) {
             // 更新路标点在观测帧中的使用次数
-            mappoint->increaseUsedTimes();
+            if (!mappoint->isTrackingOnly()) {
+                mappoint->increaseUsedTimes();
+            }
         }
     }
 
@@ -304,7 +319,7 @@ double Tracking::relativeRotation() {
 }
 
 void Tracking::showTracking() {
-    if (is_use_visualization_) {
+    if (show_tracking_) {
         visual_drawer_->updateFrame(frame_cur_);
     }
 }
@@ -515,10 +530,20 @@ int Tracking::depthAssociationMapPoint() {
     TimeCost timecost;
 
     vector<cv::Point2f> pts2d_map_undis;
-    vector<MapPointType> mappoint_type;
-    auto features = frame_ref_->features();
+    vector<VisualMapPoint::Ptr> candidates;
+    const auto &features = frame_ref_->features();
     for (const auto &mappoint : mappoint_matched_) {
-        pts2d_map_undis.push_back(features[mappoint->id()]->keyPoint());
+        if (mappoint->isTrackingOnly() || mappoint->mapPointType() == MAPPOINT_DEPTH_ASSOCIATED) {
+            continue;
+        }
+        const auto feature = features.find(mappoint->id());
+        if (feature != features.end() && feature->second && !feature->second->isOutlier()) {
+            candidates.push_back(mappoint);
+            pts2d_map_undis.push_back(feature->second->keyPoint());
+        }
+    }
+    if (candidates.empty()) {
+        return 0;
     }
 
     PointCloud unit_sphere_features;
@@ -538,11 +563,6 @@ int Tracking::depthAssociationMapPoint() {
     int num_succeed = 0;
     vector<MapPointType> mappoint_types;
     for (size_t k = 0; k < unit_sphere_features.size(); k++) {
-        if (mappoint_matched_[k]->mapPointType() == MAPPOINT_DEPTH_ASSOCIATED) {
-            mappoint_types.push_back(MAPPOINT_NONE);
-            continue;
-        }
-
         auto &point = unit_sphere_features[k];
 
         auto type = depthAssociationPlaneFitting(point);
@@ -564,14 +584,13 @@ int Tracking::depthAssociationMapPoint() {
         const auto &point = unit_sphere_features.points[k];
         auto depth        = point.intensity;
 
-        if ((mappoint_matched_[k]->mapPointType() == MAPPOINT_DEPTH_ASSOCIATED) ||
-            (mappoint_types[k] == MAPPOINT_NONE) || !VisualMapPoint::isGoodDepth(depth, 1.0)) {
+        if (mappoint_types[k] == MAPPOINT_NONE || !VisualMapPoint::isGoodDepth(depth, 1.0)) {
             continue;
         }
 
         Vector3d pc(point.x, point.y, point.z);
         auto pw       = camera_->cam2world(pc, frame_ref_->pose());
-        auto mappoint = mappoint_matched_[k];
+        auto mappoint = candidates[k];
 
         // 重设路标点的参考帧
         mappoint->setReferenceFrame(frame_ref_, pw, pts2d_map_undis[k], depth, mappoint_types[k]);
@@ -740,7 +759,7 @@ bool Tracking::trackMappoint() {
     if (pts2d_matched.empty()) {
         LOGE << "Track previous with mappoint failed at " << Logging::doubleData(frame_cur_->stamp());
         // 清除上一帧的跟踪
-        if (is_use_visualization_) {
+        if (show_tracking_) {
             visual_drawer_->updateTrackedMapPoints({}, {}, {});
         }
         return false;
@@ -753,6 +772,7 @@ bool Tracking::trackMappoint() {
     // 匹配的3D-2D
     frame_cur_->clearFeatures();
     tracked_mappoint_.clear();
+    size_t tracking_only_matches = 0;
     for (size_t k = 0; k < pts2d_matched_undis.size(); k++) {
         auto mappoint = mappoint_matched_[k];
 
@@ -766,10 +786,14 @@ bool Tracking::trackMappoint() {
 
         // 用于更新使用次数
         tracked_mappoint_.push_back(mappoint);
+        tracking_only_matches += mappoint->isTrackingOnly();
+    }
+    if (tracking_only_matches > 0) {
+        LOG_EVERY_N_SEC(INFO, 5) << "Tracking-only landmarks matched: " << tracking_only_matches;
     }
 
     // 路标点跟踪情况
-    if (is_use_visualization_) {
+    if (show_tracking_) {
         visual_drawer_->updateTrackedMapPoints(pts2d_map, pts2d_matched, mappoint_type);
     }
 
@@ -855,7 +879,7 @@ bool Tracking::trackReferenceFrame() {
 
     if (pts2d_ref_.empty()) {
         LOGW << "No new feature in previous frame";
-        if (is_use_visualization_) {
+        if (show_tracking_) {
             visual_drawer_->updateTrackedRefPoints({}, {});
         }
         return false;
@@ -899,14 +923,14 @@ bool Tracking::trackReferenceFrame() {
 
     if (pts2d_cur_.empty()) {
         LOGW << "No new feature in previous frame";
-        if (is_use_visualization_) {
+        if (show_tracking_) {
             visual_drawer_->updateTrackedRefPoints({}, {});
         }
         return false;
     }
 
     // 从参考帧跟踪过来的新特征点
-    if (is_use_visualization_) {
+    if (show_tracking_) {
         visual_drawer_->updateTrackedRefPoints(pts2d_ref_, pts2d_cur_);
     }
 
@@ -922,7 +946,12 @@ void Tracking::featuresDetection(bool ismask) {
     TimeCost timecost;
 
     // 特征点足够则无需提取
-    int num_features = static_cast<int>(frame_cur_->features().size() + pts2d_ref_.size());
+    const auto &features = frame_cur_->features();
+    const int num_active_landmarks = static_cast<int>(std::count_if(features.begin(), features.end(), [](const auto &item) {
+        const auto mappoint = item.second->getMapPoint();
+        return !mappoint || !mappoint->isTrackingOnly();
+    }));
+    const int num_features = num_active_landmarks + static_cast<int>(pts2d_ref_.size());
     if (num_features > (track_max_features_ - 5)) {
         return;
     }
@@ -944,7 +973,7 @@ void Tracking::featuresDetection(bool ismask) {
     mask_gpu.upload(mask);
 
     cv::cuda::GpuMat corners_gpu;
-    int track_num = track_max_features_ - static_cast<int>(frame_cur_->features().size());
+    int track_num = track_max_features_ - num_active_landmarks;
     corners_detector_->setMaxCorners(track_num);
     corners_detector_->detect(image_cur_gpu_, corners_gpu, mask_gpu);
 

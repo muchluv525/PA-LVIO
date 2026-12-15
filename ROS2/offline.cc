@@ -2,6 +2,7 @@
 #include "lidar/livox_packet.h"
 #include "lvio/lvio.h"
 #include "sensor_input.h"
+#include "replay_view.h"
 
 #include <livox_ros_driver2/msg/custom_msg.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -9,6 +10,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rosbag2_cpp/reader.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
+#include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <yaml-cpp/yaml.h>
 
@@ -36,9 +38,27 @@ Message deserialize(const rosbag2_storage::SerializedBagMessage &bag_message) {
     return message;
 }
 
-void waitForInput(LVIO &lvio) {
+cv::Mat decodeRawImage(const sensor_msgs::msg::Image &message) {
+    const bool gray = message.encoding == "mono8" || message.encoding == "8UC1";
+    const bool bgr = message.encoding == "bgr8";
+    const size_t channels = gray ? 1 : 3;
+    if ((!gray && !bgr && message.encoding != "rgb8") || !message.width || !message.height ||
+        message.step < message.width * channels || message.data.size() < size_t(message.step) * message.height) {
+        throw std::runtime_error("Invalid raw image or unsupported encoding: " + message.encoding);
+    }
+    cv::Mat source(message.height, message.width, gray ? CV_8UC1 : CV_8UC3,
+                   const_cast<uint8_t *>(message.data.data()), message.step);
+    if (bgr) {
+        cv::Mat rgb;
+        cv::cvtColor(source, rgb, cv::COLOR_BGR2RGB);
+        return rgb;
+    }
+    return source.clone();
+}
+
+void waitForInput(LVIO &lvio, size_t lidar_queue_limit) {
     const auto deadline = Clock::now() + 25s;
-    while (!lvio.canAddData()) {
+    while (!lvio.canAddData(lidar_queue_limit)) {
         if (!rclcpp::ok() || !lvio.isRunning() || Clock::now() >= deadline) {
             throw std::runtime_error("PA-LVIO stopped accepting input");
         }
@@ -48,13 +68,20 @@ void waitForInput(LVIO &lvio) {
 
 void replay(LVIO &lvio, const YAML::Node &config, const std::string &bag_path, Clock::time_point begin) {
     const auto ros = config["ros"];
+    const double playback_rate = ros["offline_playback_rate"].as<double>(0.);
+    if (!std::isfinite(playback_rate) || playback_rate < 0.) {
+        throw std::invalid_argument("offline_playback_rate must be finite and nonnegative");
+    }
     const auto lidar = config["lidar"];
+    // Keep camera and IMU delivery moving while scans wait through a long stop.
+    const auto lidar_queue_limit = ros["offline_lidar_queue_frames"].as<size_t>(0);
     const auto imu_topic   = ros["imu_topic"].as<std::string>();
     const auto image_topic = ros["image_topic"].as<std::string>();
     const auto lidar_topic = ros["lidar_topic"].as<std::string>();
     const bool use_visual = config["visual"]["is_use_visual"].as<bool>();
     const bool use_lidar = lidar["is_use_lidar"].as<bool>();
     const bool use_depth = use_visual && config["visual"]["is_use_lidar_depth"].as<bool>();
+    const bool compressed_image = ros["use_compressed_image"].as<bool>();
     const bool resize_image = ros["resize_image_to_half"].as<bool>(false);
     const bool imu_flu_in_g = ros["livox_imu_flu_accel_in_g"].as<bool>(false);
     const double min_range = lidar["nearest_distance"].as<double>();
@@ -85,11 +112,15 @@ void replay(LVIO &lvio, const YAML::Node &config, const std::string &bag_path, C
         if (!rclcpp::ok()) {
             throw std::runtime_error("Offline replay interrupted");
         }
-        waitForInput(lvio);
+        waitForInput(lvio, lidar_queue_limit);
         const auto bag_message = reader.read_next();
         last_stamp = bag_message->time_stamp;
         if (first_stamp == 0) {
             first_stamp = last_stamp;
+        }
+        if (playback_rate > 0.) {
+            const std::chrono::duration<double> elapsed((last_stamp - first_stamp) * 1.e-9 / playback_rate);
+            std::this_thread::sleep_until(begin + std::chrono::duration_cast<Clock::duration>(elapsed));
         }
 
         if (bag_message->topic_name == imu_topic) {
@@ -110,17 +141,26 @@ void replay(LVIO &lvio, const YAML::Node &config, const std::string &bag_path, C
             previous_imu_stamp = stamp;
             ++imu_count;
         } else if (bag_message->topic_name == image_topic) {
-            const auto message = deserialize<sensor_msgs::msg::CompressedImage>(*bag_message);
             const auto decode_begin = Clock::now();
-            auto image = decodeCompressedImage(message);
+            cv::Mat image;
+            uint64_t image_stamp;
+            if (compressed_image) {
+                const auto message = deserialize<sensor_msgs::msg::CompressedImage>(*bag_message);
+                image_stamp = sensorTime(message.header.stamp);
+                image = decodeCompressedImage(message);
+            } else {
+                const auto message = deserialize<sensor_msgs::msg::Image>(*bag_message);
+                image_stamp = sensorTime(message.header.stamp);
+                image = decodeRawImage(message);
+            }
             decode_time += Clock::now() - decode_begin;
             if (image.empty()) {
-                throw std::runtime_error("Failed to decode compressed image");
+                throw std::runtime_error("Failed to decode image");
             }
             if (resize_image) {
                 cv::resize(image, image, image.size() / 2);
             }
-            const double stamp = static_cast<double>(sensorTime(message.header.stamp)) * 1e-9;
+            const double stamp = static_cast<double>(image_stamp) * 1e-9;
             lvio.addNewVisualFrame(visual::VisualFrame::createFrame(stamp, image));
             ++image_count;
         } else if (bag_message->topic_name == lidar_topic) {
@@ -170,16 +210,27 @@ int main(int argc, char **argv) {
     int status = 0;
     try {
         const auto config = YAML::LoadFile(argv[1]);
-        if (config["is_use_visualization"].as<bool>() ||
-            (config["visual"]["is_use_visual"].as<bool>() && !config["ros"]["use_compressed_image"].as<bool>()) ||
-            config["lidar"]["lidar_type"].as<int>() != Livox) {
-            throw std::runtime_error("Offline mode requires visualization off, compressed images and Livox LiDAR");
+        if (config["lidar"]["lidar_type"].as<int>() != Livox) {
+            throw std::runtime_error("Offline mode requires Livox LiDAR");
+        }
+        rclcpp::Node::SharedPtr node;
+        std::shared_ptr<pa_lvio_ros2::LiveView> view;
+        if (config["is_use_visualization"].as<bool>()) {
+            node = std::make_shared<rclcpp::Node>("pa_lvio_offline");
+            const auto ros = config["ros"];
+            const auto scale = ros["rviz_tracking_scale"].as<double>(0.5);
+            const auto interval = ros["rviz_tracking_interval_ms"].as<int>(80);
+            if (!(scale >= 0.25 && scale <= 1.) || interval < 25 || interval > 1000) {
+                throw std::invalid_argument("invalid RViz tracking scale or interval");
+            }
+            view = std::make_shared<pa_lvio_ros2::LiveView>(*node, config["lidar"]["is_use_lidar"].as<bool>(),
+                config["visual"]["is_use_visual"].as<bool>(), scale, std::chrono::milliseconds(interval));
         }
         const auto output = config["outputpath"].as<std::string>();
         std::filesystem::create_directories(output);
         Logging::initialization(true, true, output + "/lvio.log");
         const auto begin = Clock::now();
-        LVIO lvio(argv[1], output, nullptr, nullptr, LVIO::TrajectoryFrame::FLU);
+        LVIO lvio(argv[1], output, view, view, LVIO::TrajectoryFrame::FLU);
         if (!lvio.isRunning()) {
             throw std::runtime_error("Failed to initialize PA-LVIO");
         }

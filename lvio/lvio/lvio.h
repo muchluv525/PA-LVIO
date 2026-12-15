@@ -25,7 +25,10 @@
 #include "lidar/lidar_frame.h"
 #include "lidar/lidar_map.h"
 #include "lidar/lidar_viewer.h"
+#include <set>
 #include "lvio/optimizer.h"
+#include "stationary/attitude_still_check.h"
+#include "stationary/diagnostics.h"
 #include "visual/tracking.h"
 #include "visual/visual_drawer.h"
 
@@ -36,12 +39,15 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <iostream>
 #include <thread>
 #include <unordered_map>
 
 using lidar::LidarFrame;
 using visual::VisualFrame;
+
+namespace vins_init { class Initializer; class PostDiagnostics; }
 
 class LVIO {
 
@@ -63,16 +69,19 @@ public:
     typedef std::unique_lock<std::mutex> Lock;
 
     enum class TrajectoryFrame { FRD, FLU };
+    enum class InputMode { Offline, Realtime };
+    using OdometryCallback = std::function<void(const IntegrationState &, const IMU &)>;
 
     LVIO() = delete;
     explicit LVIO(const string &configfile, const string &outputpath, visual::VisualDrawer::Ptr visual_drawer,
-                  lidar::LidarViewer::Ptr lidar_viewer, TrajectoryFrame trajectory_frame = TrajectoryFrame::FRD);
+                  lidar::LidarViewer::Ptr lidar_viewer, TrajectoryFrame trajectory_frame = TrajectoryFrame::FRD,
+                  OdometryCallback odometry_callback = {}, InputMode input_mode = InputMode::Offline);
 
     bool addNewImu(const IMU &imu);
     bool addNewVisualFrame(const VisualFrame::Ptr &frame);
     bool addNewLidarFrame(const LidarFrame::Ptr &frame);
     bool addNewPointCloud(PointCloudCustomPtr pointcloud);
-    bool canAddData();
+    bool canAddData(size_t lidar_queue_limit = 0);
     bool isBufferEmpty();
 
     void setFinished();
@@ -88,6 +97,7 @@ public:
 private:
     // 数据处理
     bool lvioInitialization(double last_time, double current_time);
+    bool visualInertialInitialization(const VisualFrame::Ptr &frame);
     int lvioVisualTrackingProcessing(VisualFrame::Ptr frame);
     int lvioLidarProcessing(LidarFrame::Ptr frame);
     bool lvioOptimizationProcessing();
@@ -98,6 +108,9 @@ private:
     IntegrationState addNewTimeNode(double time, NodeType type);
     void addNewVisualFrameTimeNode(VisualFrame::Ptr frame);
     bool removeUnusedTimeNode();
+    bool removeIntermediateTimeNode(double time, std::uint64_t id = 0);
+    bool tryStationaryUpdate(double time);
+    void markStationaryNode(double time, bool auxiliary);
     void addNewLidarFrameTimeNode(LidarFrame::Ptr frame, bool is_add_node);
 
     // INS数据
@@ -132,6 +145,8 @@ private:
     const size_t RESERVED_INS_NUM   = 400; // INS窗口内保留的数量
 
     const double RESERVED_BUFFER_LENGTH = 10.0; // Buffer保存的数据时间长度
+    static constexpr size_t REALTIME_IMAGE_BUFFER_SIZE = 4;
+    static constexpr double REALTIME_LIDAR_BUFFER_SECONDS = 2.0;
     const uint32_t WAITING_DELAY_IN_US  = 100;  // 数据等待微秒时间
 
     // INS初始化节点的时间间隔
@@ -152,12 +167,28 @@ private:
 
     // 融合对象
     visual::Tracking::Ptr tracking_;
+    std::shared_ptr<vins_init::Initializer> vins_initializer_;
+    std::shared_ptr<vins_init::PostDiagnostics> startup_diagnostics_;
+    bool initialization_uses_map_{false};
+    bool legacy_multi_window_prior_{false};
+    Vector3d initialization_gyro_prior_{Vector3d::Zero()}, initialization_accel_prior_{Vector3d::Zero()};
     visual::VisualMap::Ptr visual_map_;
     visual::Camera::Ptr camera_;
     visual::VisualDrawer::Ptr visual_drawer_;
     lidar::LidarMap::Ptr lidar_map_;
     lidar::LidarViewer::Ptr lidar_viewer_;
     Optimizer::Ptr optimizer_;
+    std::unique_ptr<stationary::Diagnostics> stationary_diagnostics_;
+    bool stationary_updates_{false};
+    std::unique_ptr<stationary::AttitudeStillCheck> stationary_attitude_check_;
+    bool retain_auxiliary_nodes_{false};
+    bool condense_auxiliary_nodes_{false};
+    bool preserve_stationary_boundaries_{false};
+    std::set<std::uint64_t> stationary_auxiliary_nodes_;
+    double stationary_update_period_{0.25};
+    std::uint64_t stationary_auxiliary_episode_{0};
+    std::uint64_t stationary_anchor_id_{0};
+    std::uint64_t stationary_rolling_id_{0};
 
     // 多线程
     tbb::task_group task_group_;
@@ -223,6 +254,8 @@ private:
     FileSaver::Ptr lidar_ext_filesaver_;
     FileSaver::Ptr traj_filesaver_;
     const TrajectoryFrame trajectory_frame_;
+    const OdometryCallback odometry_callback_;
+    const InputMode input_mode_;
 
     bool is_save_pointcloud_{false};
     string rgb_pcd_file_;

@@ -47,7 +47,7 @@ public:
     typedef std::shared_ptr<VisualMapPoint> Ptr;
 
     static constexpr double DEFAULT_DEPTH  = 10.0;
-    static constexpr double NEAREST_DEPTH  = 1;   // 最近可用路标点深度
+    static constexpr double NEAREST_DEPTH  = 0.1;   // 最近可用路标点深度
     static constexpr double FARTHEST_DEPTH = 200; // 最远可用路标点深度
 
     VisualMapPoint() = delete;
@@ -99,6 +99,12 @@ public:
 
     void removeAllObservations() {
         observations_.clear();
+    }
+
+    void retainForTracking(const std::shared_ptr<VisualFrame> &frame, const cv::Point2f &keypoint, double depth);
+
+    bool isTrackingOnly() const {
+        return tracking_only_;
     }
 
     const std::vector<std::weak_ptr<VisualFeature>> &observations() {
@@ -168,6 +174,7 @@ private:
     int used_times_;
     int observed_times_;
     bool isoutlier_;
+    bool tracking_only_{false};
 
     ulong id_;
     MapPointType mappoint_type_{MAPPOINT_NONE};

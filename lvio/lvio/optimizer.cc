@@ -19,6 +19,10 @@
  */
 
 #include "lvio/optimizer.h"
+#include "stationary/position_hold_factor.h"
+#include "stationary/stationary_attitude_factors.h"
+#include "stationary/relative_position_factor.h"
+#include "stationary/jump_probe.h"
 
 #include "common/logging.h"
 #include "common/misc.h"
@@ -53,6 +57,117 @@
 namespace {
 int solverThreads() {
     return static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+}
+
+vector<int> lidarFrameStateIndices(const std::deque<lidar::LidarFrame::Ptr> &keyframes,
+                                  const deque<double> &timelist) {
+    vector<int> indices;
+    indices.reserve(keyframes.size());
+    for (const auto &frame : keyframes) {
+        indices.push_back(Optimizer::getStateDataIndex(timelist, frame->stamp()));
+    }
+    return indices;
+}
+
+template <typename AddFactor>
+void forEachFrameToFrameLidarFactor(const std::deque<lidar::LidarFrame::Ptr> &keyframes,
+                                    const vector<int> &frames_index, deque<StateData> &states,
+                                    double *extrinsic, double point_to_plane_std, size_t num_marg,
+                                    AddFactor add_factor) {
+    if (keyframes.size() < 2 || frames_index.back() < 0) {
+        return;
+    }
+
+    const auto &current = keyframes.back();
+    const auto &points = current->pointCloudLidar()->points;
+    const auto &types = current->featuresType();
+    const int current_index = frames_index.back();
+    const bool use_plane_ba = keyframes.size() >= lidar::LidarMap::MINIMUM_PLANE_BA_FEATURES;
+    auto is_marginalized = [num_marg](int index) { return static_cast<size_t>(index) < num_marg; };
+    const bool remove_current = is_marginalized(current_index);
+
+    for (size_t k = 0; k < points.size(); ++k) {
+        if (!use_plane_ba) {
+            for (size_t i = 0; i + 1 < keyframes.size(); ++i) {
+                const auto &reference = keyframes[i];
+                const int ref_index = frames_index[i];
+                if (ref_index < 0 || k >= reference->features().size()) {
+                    continue;
+                }
+                const auto &feature = reference->features()[k];
+                if (!feature || feature->featureType() == lidar::FEATURE_NONE || feature->isOutlier()) {
+                    continue;
+                }
+                const bool remove_reference = is_marginalized(ref_index);
+                if (num_marg && !remove_reference && !remove_current) {
+                    continue;
+                }
+                vector<int> drop_indices;
+                if (remove_reference) {
+                    drop_indices.push_back(0);
+                }
+                if (remove_current) {
+                    drop_indices.push_back(1);
+                }
+                auto factor = std::make_unique<LidarFactor>(
+                    points[k], feature->normalVector(), feature->center(), point_to_plane_std,
+                    reference->velocity(), reference->angularVelocity(), reference->timeDelay(),
+                    current->velocity(), current->angularVelocity(), current->timeDelay());
+                add_factor(std::move(factor),
+                           vector<double *>{states[ref_index].pose, states[current_index].pose, extrinsic,
+                                            extrinsic + 7},
+                           std::move(drop_indices), feature);
+            }
+            continue;
+        }
+
+        if (k >= types.size() || types[k] != lidar::FEATURE_PLANE_BA) {
+            continue;
+        }
+        vector<Vector3d> lidar_points, velocities, angular_velocities;
+        vector<double> time_delays;
+        vector<double *> parameter_blocks;
+        vector<int> drop_indices;
+        lidar::LidarFeature::Ptr first_feature;
+        auto append_frame = [&](const lidar::LidarFrame::Ptr &frame, int index, const Vector3d &point) {
+            if (is_marginalized(index)) {
+                drop_indices.push_back(static_cast<int>(parameter_blocks.size()));
+            }
+            lidar_points.push_back(point);
+            velocities.push_back(frame->velocity());
+            angular_velocities.push_back(frame->angularVelocity());
+            time_delays.push_back(frame->timeDelay());
+            parameter_blocks.push_back(states[index].pose);
+        };
+        for (size_t i = 0; i + 1 < keyframes.size(); ++i) {
+            const auto &reference = keyframes[i];
+            const int index = frames_index[i];
+            if (index < 0 || k >= reference->features().size()) {
+                continue;
+            }
+            const auto &feature = reference->features()[k];
+            if (!feature || feature->featureType() != lidar::FEATURE_PLANE_BA || feature->isOutlier() ||
+                feature->nearestPoints().empty()) {
+                continue;
+            }
+            if (!first_feature) {
+                first_feature = feature;
+            }
+            append_frame(reference, index, feature->nearestPoints().front());
+        }
+        if (!first_feature || (num_marg && drop_indices.empty() && !remove_current)) {
+            continue;
+        }
+        append_frame(current, current_index, points[k].getVector3fMap().cast<double>());
+        parameter_blocks.push_back(extrinsic);
+        parameter_blocks.push_back(extrinsic + 7);
+
+        // Every current point gives one plane BA factor, even when several of its poses leave the window.
+        auto factor = std::make_unique<LidarBAFactor>(std::move(lidar_points), std::move(velocities),
+                                                      std::move(angular_velocities), std::move(time_delays),
+                                                      first_feature->pointStd());
+        add_factor(std::move(factor), std::move(parameter_blocks), std::move(drop_indices), first_feature);
+    }
 }
 } // namespace
 
@@ -135,6 +250,11 @@ Optimizer::Optimizer(const string &configfile, const std::shared_ptr<const Integ
     LOGI << "Optimizer is constructed";
 }
 
+void Optimizer::enableStationaryInformation(const std::string &output_path, const Vector3d &axis_body) {
+    stationary_axis_body_ = axis_body;
+    stationary_information_ = std::make_unique<stationary::LidarInformation>(output_path);
+}
+
 bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &statedatalist,
                              deque<PreBasePtr> &preintegrationlist) {
     static int first_num_iterations  = 5;
@@ -182,6 +302,7 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
     Residuals visual_residuals;
     if (is_use_visual_) {
         visual_residuals = addReprojectionFactors(problem, true, timelist, statedatalist);
+        startup_visual_factors_ = visual_residuals.size();
     }
 
     // 激光点到面残差
@@ -199,6 +320,12 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
     }
     LOGI << msg << " factors";
 
+    const auto probe_time = timelist.back();
+    jump_probe::graph(probe_time, "first_before", problem, statedatalist);
+    jump_probe::imu(probe_time, preintegrationlist, statedatalist);
+    jump_probe::costs(probe_time, "first_before", problem, statedatalist);
+    jump_probe::counterfactuals(probe_time, problem, options, statedatalist);
+
     // 第一次优化
     {
         timecost.restart();
@@ -207,6 +334,8 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
         solver.Solve(options, &problem, &summary);
         // LOGI << summary.BriefReport();
 
+        jump_probe::iterations(probe_time, "first", summary);
+        jump_probe::costs(probe_time, "first_after", problem, statedatalist);
         iterations_[0] = summary.num_successful_steps;
         timecosts_[0]  = timecost.costInMillisecond();
     }
@@ -252,6 +381,9 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
         }
     }
 
+    jump_probe::graph(probe_time, "second_before", problem, statedatalist);
+    jump_probe::costs(probe_time, "second_before", problem, statedatalist);
+
     // 第二次优化
     {
         // 第二次迭代次数
@@ -263,6 +395,8 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
         solver.Solve(options, &problem, &summary);
         // LOGI << summary.BriefReport();
 
+        jump_probe::iterations(probe_time, "second", summary);
+        jump_probe::costs(probe_time, "second_after", problem, statedatalist);
         iterations_[1] = summary.num_successful_steps;
         timecosts_[1]  = timecost.costInMillisecond();
 
@@ -270,6 +404,18 @@ bool Optimizer::optimization(const deque<double> &timelist, deque<StateData> &st
             // 进行必要的重积分
             doReintegration(preintegrationlist, statedatalist);
         }
+    }
+
+    if (stationary_information_ && is_use_lidar_) {
+        std::vector<ceres::ResidualBlockId> ids;
+        ids.reserve(lidar_residuals.size());
+        for (const auto &factor : lidar_residuals) {
+            ids.push_back(factor.first);
+        }
+        auto &latest = statedatalist.back();
+        const auto state = Preintegration::stateFromData(latest);
+        stationary_information_->record(latest.time, "window_latest_plane", problem, latest.pose, ids,
+                                         state.q * stationary_axis_body_);
     }
 
     if (optimize_calculate_covariance_) {
@@ -352,6 +498,18 @@ void Optimizer::lidarFrameToMapOptimization(lidar::LidarFrame::Ptr frame) {
     }
     options.max_num_iterations = 10;
     solver.Solve(options, &problem, &summary);
+
+    if (stationary_information_) {
+        std::vector<ceres::ResidualBlockId> ids;
+        ids.reserve(residual_block.size());
+        for (const auto &factor : residual_block) {
+            ids.push_back(factor.first);
+        }
+        double *pose = frame->frameToMapPose();
+        const Quaterniond q(pose[6], pose[3], pose[4], pose[5]);
+        stationary_information_->record(frame->stamp(), "lidar_frame_to_map", problem, pose, ids,
+                                         q * (pose_b_l_.R.transpose() * stationary_axis_body_));
+    }
 
     // 计算最新状态的协方差
     ceres::Covariance::Options cov_options;
@@ -617,6 +775,7 @@ bool Optimizer::marginalization(deque<double> &timelist, deque<StateData> &state
         marginalization_info->addResidualBlockInfo(residual);
     }
 
+    std::size_t marginalized_zupt = 0, marginalized_relative = 0;
     // 预积分因子
     for (size_t k = 0; k < num_marg; k++) {
         // 由于会移除多个预积分, 会导致出现保留和移除同时出现, 判断索引以区分
@@ -627,13 +786,31 @@ bool Optimizer::marginalization(deque<double> &timelist, deque<StateData> &state
             marg_index = {0, 1, 2, 3};
         }
 
-        auto factor = std::make_shared<PreintegrationFactor>(preintegrationlist[k]);
-        auto residual =
-            std::make_shared<ResidualBlockInfo>(factor, nullptr,
-                                                vector<double *>{statedatalist[k].pose, statedatalist[k].mix,
-                                                                 statedatalist[k + 1].pose, statedatalist[k + 1].mix},
-                                                marg_index);
-        marginalization_info->addResidualBlockInfo(residual);
+        const bool condensed = stationary_edges_.add(*marginalization_info, statedatalist[k],
+                                                     statedatalist[k + 1], k + 1 < num_marg);
+        if (!condensed) {
+            auto factor = std::make_shared<PreintegrationFactor>(preintegrationlist[k]);
+            auto residual = std::make_shared<ResidualBlockInfo>(factor, nullptr,
+                vector<double *>{statedatalist[k].pose, statedatalist[k].mix,
+                                 statedatalist[k + 1].pose, statedatalist[k + 1].mix}, marg_index);
+            marginalization_info->addResidualBlockInfo(residual);
+        }
+        const double first = statedatalist[k].time;
+        const double last = statedatalist[k + 1].time;
+        if (stationary_states_.has(statedatalist[k].stable_id)) {
+            ++marginalized_zupt;
+            auto zupt = std::make_shared<ImuZeroVelocityFactor>(ZERO_VELOCITY_STD);
+            marginalization_info->addResidualBlockInfo(std::make_shared<ResidualBlockInfo>(
+                zupt, nullptr, vector<double *>{statedatalist[k].mix}, vector<int>{0}));
+        }
+        if (!condensed && stationary_position_noise_ > 0.0 &&
+            stationary_states_.sameEpisode(statedatalist[k].stable_id, statedatalist[k + 1].stable_id)) {
+            ++marginalized_relative;
+            auto position = std::make_shared<stationary::RelativePositionFactor>(stationaryPositionSigma(first, last));
+            const vector<int> positions = k + 1 == num_marg ? vector<int>{0} : vector<int>{0, 1};
+            marginalization_info->addResidualBlockInfo(std::make_shared<ResidualBlockInfo>(
+                position, nullptr, vector<double *>{statedatalist[k].pose, statedatalist[k + 1].pose}, positions));
+        }
     }
 
     // 先验约束因子
@@ -758,7 +935,7 @@ bool Optimizer::marginalization(deque<double> &timelist, deque<StateData> &state
 
         for (auto const &feature : features) {
             auto mappoint = feature.second->getMapPoint();
-            if (feature.second->isOutlier() || !mappoint || mappoint->isOutlier()) {
+            if (feature.second->isOutlier() || !mappoint || mappoint->isOutlier() || mappoint->isTrackingOnly()) {
                 continue;
             }
 
@@ -852,88 +1029,19 @@ bool Optimizer::marginalization(deque<double> &timelist, deque<StateData> &state
         }
     }
 
-    if (is_use_lidar_) {
-        // 可能移除多个雷达节点
-        const auto &keyframes        = lidar_map_->keyframes();
-        const auto &cur_frame        = keyframes.back();
-        size_t frames_size           = keyframes.size();
-        const auto &cur_points_lidar = cur_frame->pointCloudLidar()->points;
-
-        // 获取关键帧时间节点索引
-        vector<int> frames_index(keyframes.size());
-        for (size_t k = 0; k < frames_size; k++) {
-            int index       = getStateDataIndex(timelist, keyframes[k]->stamp());
-            frames_index[k] = index;
-            if (index < 0) {
-                LOGE << "Wrong matched lidar frame at " << Logging::doubleData(keyframes[k]->stamp());
-                continue;
-            }
-        }
-
-        auto loss_function = std::make_shared<ceres::HuberLoss>(1.0);
-        for (size_t i = 0; i < lidar_map_->keyframes().size() - 1; i++) {
-            auto ref_frame = lidar_map_->keyframes()[i];
-            if (MISC::isTheSameTimeNode(ref_frame->stamp(), last_time, MISC::MINIMUM_TIME_INTERVAL) ||
-                (ref_frame->stamp() > last_time)) {
-                break;
-            }
-
-            const auto &features = ref_frame->features();
-            for (size_t k = 0; k < features.size(); k++) {
-                const auto &feature = features[k];
-                // 无效特征
-                if (!feature || (feature->featureType() == lidar::FEATURE_NONE) || feature->isOutlier()) {
-                    continue;
-                }
-
-                if (feature->featureType() == lidar::FEATURE_PLANE_BA) {
-                    vector<Vector3d> points_lidar;
-                    vector<Vector3d> vels;
-                    vector<Vector3d> omegas;
-                    vector<double> tds;
-                    vector<double *> parameter_block;
-                    lidar::LidarFeature::Ptr first_feature = nullptr;
-                    for (size_t i = 0; i < frames_size - 1; i++) {
-                        const auto &frame = keyframes[i];
-
-                        // 无效特征
-                        const auto &feature = frame->features()[k];
-                        if (!feature || (feature->featureType() != lidar::FEATURE_PLANE_BA) || feature->isOutlier()) {
-                            continue;
-                        }
-                        if (!first_feature) {
-                            first_feature = feature;
-                        }
-                        const auto &nearest_point = feature->nearestPoints().front();
-
-                        // 特征所在帧
-                        points_lidar.push_back(nearest_point);
-                        vels.push_back(frame->velocity());
-                        omegas.push_back(frame->angularVelocity());
-                        tds.push_back(frame->timeDelay());
-                        int index = frames_index[i];
-                        parameter_block.push_back(statedatalist[index].pose);
-                    }
-                    // 当前帧
-                    points_lidar.push_back(cur_points_lidar[k].getVector3fMap().cast<double>());
-                    vels.push_back(cur_frame->velocity());
-                    omegas.push_back(cur_frame->angularVelocity());
-                    tds.push_back(cur_frame->timeDelay());
-                    int index = frames_index.back();
-                    parameter_block.push_back(statedatalist[index].pose);
-
-                    // 外参和时间偏移
-                    parameter_block.push_back(extrinsic_b_l_);
-                    parameter_block.push_back(&extrinsic_b_l_[7]);
-
-                    auto factor =
-                        std::make_shared<LidarBAFactor>(points_lidar, vels, omegas, tds, first_feature->pointStd());
-                    auto residual = std::make_shared<ResidualBlockInfo>(factor, loss_function, parameter_block,
-                                                                        std::vector<int>{0});
-                    marginalization_info->addResidualBlockInfo(residual);
-                }
-            }
-        }
+    if (is_use_lidar_ && num_marg > 0) {
+        const auto &keyframes = lidar_map_->keyframes();
+        const auto frames_index = lidarFrameStateIndices(keyframes, timelist);
+        auto loss = std::make_shared<ceres::HuberLoss>(1.0);
+        forEachFrameToFrameLidarFactor(
+            keyframes, frames_index, statedatalist, extrinsic_b_l_, optimize_point_to_plane_std_, num_marg,
+            [&](std::unique_ptr<ceres::CostFunction> factor, vector<double *> blocks, vector<int> marginalized,
+                const lidar::LidarFeature::Ptr &) {
+                auto cost = std::shared_ptr<ceres::CostFunction>(std::move(factor));
+                marginalization_info->addResidualBlockInfo(
+                    std::make_shared<ResidualBlockInfo>(std::move(cost), loss, std::move(blocks),
+                                                        std::move(marginalized)));
+            });
     }
 
     // 边缘化处理
@@ -957,6 +1065,8 @@ bool Optimizer::marginalization(deque<double> &timelist, deque<StateData> &state
         address[parameters_ids[reinterpret_cast<long>(extrinsic_b_l_ + 7)]] = &extrinsic_b_l_[7];
     }
     last_marginalization_parameter_blocks_ = marginalization_info->getParamterBlocks(address);
+    jump_probe::prior(timelist.back(), *marginalization_info, statedatalist, num_marg,
+                      last_marginalization_parameter_blocks_, marginalized_zupt, marginalized_relative);
     last_marginalization_info_             = std::move(marginalization_info);
 
     // 边缘化时间统计至此
@@ -970,6 +1080,7 @@ bool Optimizer::marginalization(deque<double> &timelist, deque<StateData> &state
         const auto &features = frame->features();
 
         fixed_visual_mappoints_.clear();
+        size_t retained_tracks = 0;
         for (const auto &feature : features) {
             auto mappoint = feature.second->getMapPoint();
             // 避免加入参考帧非当前帧的路标点
@@ -977,8 +1088,20 @@ bool Optimizer::marginalization(deque<double> &timelist, deque<StateData> &state
                 (mappoint->referenceFrame() != frame)) {
                 continue;
             }
-            fixed_visual_mappoints_.push_back(mappoint->pos());
+            bool retained = false;
+            for (size_t k = 1; k < keyframeids.size(); ++k) {
+                const auto &candidate = visual_map_->keyframes().at(keyframeids[k]);
+                if (candidate->stamp() >= last_time && retainLandmarkForTracking(mappoint, candidate)) {
+                    ++retained_tracks;
+                    retained = true;
+                    break;
+                }
+            }
+            if (!retained) {
+                fixed_visual_mappoints_.push_back(mappoint->pos());
+            }
         }
+        LOGI << "Landmark tracking-only handoffs: " << retained_tracks;
 
         // 关键帧
         visual_map_->removeKeyFrame(frame, true);
@@ -1000,6 +1123,8 @@ bool Optimizer::marginalization(deque<double> &timelist, deque<StateData> &state
 
     // 预积分观测及时间状态, 放最后, 需要关键帧索引需要timelist
     for (size_t k = 0; k < num_marg; k++) {
+        stationary_states_.forget(statedatalist.front().stable_id);
+        stationary_edges_.forget(statedatalist.front().stable_id);
         timelist.pop_front();
         statedatalist.pop_front();
         preintegrationlist.pop_front();
@@ -1068,6 +1193,26 @@ void Optimizer::visualMappointDepthStd(visual::VisualMapPoint::Ptr mappoint, dou
     depth_std = sqrt(depth_cov);
 }
 
+bool Optimizer::retainLandmarkForTracking(const visual::VisualMapPoint::Ptr &mappoint,
+                                          const visual::VisualFrame::Ptr &frame) {
+    if (!frame->isKeyFrame() || !mappoint->pos().allFinite()) {
+        return false;
+    }
+    const auto feature = frame->features().find(mappoint->id());
+    if (feature == frame->features().end() || !feature->second || feature->second->isOutlier() ||
+        feature->second->getMapPoint() != mappoint) {
+        return false;
+    }
+    const auto &pixel = feature->second->keyPoint();
+    const auto depth = camera_->world2cam(mappoint->pos(), frame->pose()).z();
+    const auto error = camera_->reprojectionError(frame->pose(), mappoint->pos(), pixel).norm();
+    if (!visual::VisualMapPoint::isGoodDepth(depth, 1.0) || !(error <= 3.0 * optimize_reprojection_std_)) {
+        return false;
+    }
+    mappoint->retainForTracking(frame, pixel, depth);
+    return true;
+}
+
 void Optimizer::addVisualParameters(ceres::Problem &problem) {
     if (visual_map_->keyframes().size() < 2) {
         return;
@@ -1078,7 +1223,7 @@ void Optimizer::addVisualParameters(ceres::Problem &problem) {
     depth_mappoints_.clear();
     for (const auto &landmark : visual_map_->landmarks()) {
         const auto &mappoint = landmark.second;
-        if (!mappoint || mappoint->isOutlier() || (mappoint->usedTimes() < 2)) {
+        if (!mappoint || mappoint->isOutlier() || mappoint->isTrackingOnly() || (mappoint->usedTimes() < 2)) {
             continue;
         }
 
@@ -1491,106 +1636,26 @@ Residuals Optimizer::addReprojectionFactors(ceres::Problem &problem, bool isusek
 LidarResiduals Optimizer::addLidarFactors(ceres::Problem &problem, bool isusekernel, const deque<double> &timelist,
                                           deque<StateData> &statedatalist) {
     LidarResiduals residual_block;
-    residual_block.clear();
 
-    ceres::LossFunction *loss_function = nullptr;
+    const auto &keyframes = lidar_map_->keyframes();
+    if (keyframes.empty()) {
+        return residual_block;
+    }
+    const auto frames_index = lidarFrameStateIndices(keyframes, timelist);
+
+    std::unique_ptr<ceres::LossFunction> unused_loss;
     if (isusekernel) {
-        loss_function = new ceres::HuberLoss(1.0);
+        unused_loss = std::make_unique<ceres::HuberLoss>(1.0);
     }
-
-    const auto &keyframes        = lidar_map_->keyframes();
-    const auto &cur_frame        = keyframes.back();
-    size_t frames_size           = keyframes.size();
-    size_t points_size           = cur_frame->pointCloudLidar()->size();
-    const auto &cur_points_lidar = cur_frame->pointCloudLidar()->points;
-    const auto &features_type    = cur_frame->featuresType();
-
-    // 获取关键帧时间节点索引
-    vector<int> frames_index(frames_size);
-    for (size_t k = 0; k < frames_size; k++) {
-        int index       = getStateDataIndex(timelist, keyframes[k]->stamp());
-        frames_index[k] = index;
-        if (index < 0) {
-            continue;
-        }
-    }
-
-    for (size_t k = 0; k < points_size; k++) {
-        // 初始关键帧不足以进行BA时使用帧间点到面约束
-        if (frames_size < static_cast<size_t>(lidar::LidarMap::MINIMUM_PLANE_BA_FEATURES)) {
-            for (size_t i = 0; i < frames_size - 1; i++) {
-                // 位姿状态索引
-                int ref_index = frames_index[i];
-                int cur_index = frames_index.back();
-
-                const auto &ref_frame = keyframes[i];
-                const auto &feature   = ref_frame->features()[k];
-                if (!feature || (feature->featureType() == lidar::FEATURE_NONE) || feature->isOutlier()) {
-                    continue;
-                }
-
-                auto factor = new LidarFactor(
-                    cur_points_lidar[k], feature->normalVector(), feature->center(), optimize_point_to_plane_std_,
-                    ref_frame->velocity(), ref_frame->angularVelocity(), ref_frame->timeDelay(), cur_frame->velocity(),
-                    cur_frame->angularVelocity(), cur_frame->timeDelay());
-                auto residual_block_id =
-                    problem.AddResidualBlock(factor, loss_function, statedatalist[ref_index].pose,
-                                             statedatalist[cur_index].pose, extrinsic_b_l_, &extrinsic_b_l_[7]);
-                residual_block.emplace_back(residual_block_id, feature);
-            }
-            continue;
-        }
-
-        // 平面BA约束
-        if (!features_type.empty() && (features_type[k] == lidar::FEATURE_PLANE_BA)) {
-            vector<Vector3d> points_lidar;
-            vector<Vector3d> vels;
-            vector<Vector3d> omegas;
-            vector<double> tds;
-            vector<double *> parameter_block;
-            lidar::LidarFeature::Ptr first_feature = nullptr;
-            for (size_t i = 0; i < frames_size - 1; i++) {
-                const auto &frame = keyframes[i];
-
-                // 无效特征
-                const auto &feature = frame->features()[k];
-                if (!feature || (feature->featureType() != lidar::FEATURE_PLANE_BA) || feature->isOutlier()) {
-                    continue;
-                }
-                if (!first_feature) {
-                    first_feature = feature;
-                }
-                const auto &nearest_point = feature->nearestPoints().front();
-
-                // 特征所在帧
-                points_lidar.push_back(nearest_point);
-                vels.push_back(frame->velocity());
-                omegas.push_back(frame->angularVelocity());
-                tds.push_back(frame->timeDelay());
-                int index = frames_index[i];
-                parameter_block.push_back(statedatalist[index].pose);
-            }
-            // 匹配的参考特征可能都已被剔除，此时无法构造平面约束。
-            if (!first_feature) {
-                continue;
-            }
-            // 当前帧
-            points_lidar.push_back(cur_points_lidar[k].getVector3fMap().cast<double>());
-            vels.push_back(cur_frame->velocity());
-            omegas.push_back(cur_frame->angularVelocity());
-            tds.push_back(cur_frame->timeDelay());
-            int index = frames_index.back();
-            parameter_block.push_back(statedatalist[index].pose);
-
-            // 外参和时间偏移
-            parameter_block.push_back(extrinsic_b_l_);
-            parameter_block.push_back(&extrinsic_b_l_[7]);
-
-            auto factor            = new LidarBAFactor(points_lidar, vels, omegas, tds, first_feature->pointStd());
-            auto residual_block_id = problem.AddResidualBlock(factor, loss_function, parameter_block);
-            residual_block.emplace_back(residual_block_id, first_feature);
-        }
-    }
+    auto *loss = unused_loss.get();
+    forEachFrameToFrameLidarFactor(
+        keyframes, frames_index, statedatalist, extrinsic_b_l_, optimize_point_to_plane_std_, 0,
+        [&](std::unique_ptr<ceres::CostFunction> factor, vector<double *> blocks, const vector<int> &,
+            const lidar::LidarFeature::Ptr &feature) {
+            auto id = problem.AddResidualBlock(factor.release(), loss, blocks);
+            unused_loss.release(); // The problem owns the shared loss after the first residual.
+            residual_block.emplace_back(id, feature);
+        });
 
     if (is_use_frame_to_map_) {
         vector<lidar::LidarFrame::Ptr> frames;
@@ -1639,10 +1704,60 @@ LidarResiduals Optimizer::addLidarFactors(ceres::Problem &problem, bool isuseker
     return residual_block;
 }
 
+void Optimizer::markStationaryState(std::uint64_t id, std::uint64_t episode, const Vector3d &position) {
+    stationary_states_.mark(id, episode);
+    if (stationary_anchor_std_ > 0.0) {
+        if (stationary_anchor_episode_ != episode) {
+            stationary_anchor_episode_ = episode;
+            stationary_anchor_position_ = position;
+        }
+        stationary_anchor_state_ = id;
+    }
+}
+
+void Optimizer::markStationaryAttitude(const StateData &state, std::uint64_t episode,
+                                         const Vector3d &mean_gyro) {
+    if (stationary_attitude_episode_ != episode) {
+        stationary_attitude_reference_ = Eigen::Map<const Quaterniond>(state.pose + 3).normalized();
+    }
+    stationary_attitude_episode_ = episode;
+    stationary_attitude_state_ = state.stable_id;
+    stationary_gyro_mean_ = mean_gyro;
+}
+
+bool Optimizer::prepareStationaryRetirement(const std::deque<StateData> &states, const std::deque<PreBasePtr> &edges,
+                                            std::size_t index, bool auxiliary) {
+    const auto &center = states[index];
+    if (stationary_anchor_std_ > 0.0 && center.stable_id == stationary_anchor_state_) {
+        return false;
+    }
+    for (auto *parameter : last_marginalization_parameter_blocks_) {
+        if (parameter == center.pose || parameter == center.mix) {
+            return false;
+        }
+    }
+    const auto sigma = [this](const StateData &first, const StateData &last) {
+        if (stationary_position_noise_ > 0.0 && stationary_states_.sameEpisode(first.stable_id, last.stable_id)) {
+            return stationaryPositionSigma(first.time, last.time);
+        }
+        return 0.0;
+    };
+    return stationary_edges_.allowRemoval(states, edges, index, auxiliary, stationary_states_.has(center.stable_id),
+                                          ZERO_VELOCITY_STD, sigma(states[index - 1], center),
+                                          sigma(center, states[index + 1]));
+}
+
+double Optimizer::stationaryPositionSigma(double first, double last) const {
+    return std::max(0.01, stationary_position_noise_ * std::sqrt(last - first));
+}
+
 void Optimizer::addImuFactors(ceres::Problem &problem, deque<StateData> &statedatalist,
                               deque<PreBasePtr> &preintegrationlist) {
     for (size_t k = 0; k < preintegrationlist.size(); k++) {
         // 预积分因子
+        if (stationary_edges_.add(problem, statedatalist[k], statedatalist[k + 1])) {
+            continue;
+        }
         auto factor = new PreintegrationFactor(preintegrationlist[k]);
         problem.AddResidualBlock(factor, nullptr, statedatalist[k].pose, statedatalist[k].mix,
                                  statedatalist[k + 1].pose, statedatalist[k + 1].mix);
@@ -1661,11 +1776,70 @@ void Optimizer::addImuFactors(ceres::Problem &problem, deque<StateData> &stateda
         problem.AddResidualBlock(mix_factor, nullptr, statedatalist[0].mix);
     }
 
-    // 零速约束
-    if (is_use_zupt_) {
+    size_t velocity_factors = 0;
+    size_t position_factors = 0;
+    for (size_t i = 0; i < statedatalist.size(); ++i) {
+        auto &now = statedatalist[i];
+        if (stationary_states_.has(now.stable_id)) {
+            problem.AddResidualBlock(new ImuZeroVelocityFactor(ZERO_VELOCITY_STD), nullptr, now.mix);
+            ++velocity_factors;
+        }
+        if (i > 0 && stationary_position_noise_ > 0.0) {
+            auto &previous = statedatalist[i - 1];
+            if (!stationary_edges_.has(previous, now) && stationary_states_.sameEpisode(previous.stable_id, now.stable_id)) {
+                auto factor = new stationary::RelativePositionFactor(stationaryPositionSigma(previous.time, now.time));
+                problem.AddResidualBlock(factor, nullptr, previous.pose, now.pose);
+                ++position_factors;
+            }
+        }
+    }
+    if (velocity_factors || position_factors) {
+        LOGI << "Stationary factors at " << Logging::doubleData(statedatalist.back().time) << ": "
+             << velocity_factors << " velocity, " << position_factors << " relative position";
+    }
+
+    // Keep one reference on the most recent stationary state. The reference comes
+    // from the estimator itself, so do not add it to the sensor marginalization prior.
+    if (stationary_anchor_std_ > 0.0 && stationary_anchor_episode_ != 0) {
+        const auto node = std::find_if(statedatalist.begin(), statedatalist.end(),
+            [this](const auto &state) { return state.stable_id == stationary_anchor_state_; });
+        if (node != statedatalist.end()) {
+            problem.AddResidualBlock(
+                new stationary::PositionHoldFactor(stationary_anchor_position_, stationary_anchor_std_),
+                nullptr, node->pose);
+            LOGI << "Stationary position reference at " << Logging::doubleData(node->time)
+                 << ", episode " << stationary_anchor_episode_;
+        }
+    }
+
+    if (stationary_attitude_std_ > 0. && stationary_attitude_episode_ != 0) {
+        const auto node = std::find_if(statedatalist.begin(), statedatalist.end(),
+            [this](const auto &state) { return state.stable_id == stationary_attitude_state_; });
+        if (node != statedatalist.end()) {
+            // The orientation reference is local to this stop and does not enter the marginalization prior.
+            using Gyro = ceres::AutoDiffCostFunction<stationary::GyroBiasAtRest, 3, PreintegrationNormal::NUM_MIX>;
+            problem.AddResidualBlock(new stationary::AttitudeHold(stationary_attitude_reference_,
+                stationary_attitude_std_), nullptr, node->pose);
+            problem.AddResidualBlock(new Gyro(new stationary::GyroBiasAtRest{
+                stationary_gyro_mean_, 1.0 / stationary_gyro_std_}), nullptr, node->mix);
+            LOGI << "Visual stillness attitude constraint at " << Logging::doubleData(node->time)
+                 << ", episode " << stationary_attitude_episode_;
+        }
+    }
+
+    // Keep the original velocity constraint before the independent detector confirms the stop.
+    if (is_use_zupt_ && !stationary_states_.has(statedatalist.back().stable_id)) {
         vector<double> average;
         if (MISC::detectZeroVelocity(preintegrationlist.back()->imuBuffer(), imudatarate_, average)) {
             LOGI << "Zero velocity is detected at " << Logging::doubleData(statedatalist.back().time);
+            auto &latest = statedatalist.back();
+            if (stationary_anchor_std_ > 0.0) {
+                // Before confirmation, use the propagated position only for this solve.
+                // This leaves the velocity correction active without committing to a stop location.
+                const Eigen::Map<const Vector3d> position(latest.pose);
+                problem.AddResidualBlock(new stationary::PositionHoldFactor(position, 2.0 * stationary_anchor_std_),
+                                         nullptr, latest.pose);
+            }
             auto factor = new ImuZeroVelocityFactor(ZERO_VELOCITY_STD);
             problem.AddResidualBlock(factor, nullptr, statedatalist.back().mix);
         }
@@ -1843,6 +2017,9 @@ bool Optimizer::visualLandmarkOutlierCulling() {
 void Optimizer::doReintegration(deque<PreBasePtr> &preintegrationlist, deque<StateData> &statedatalist) {
     int cnt = 0;
     for (size_t k = 0; k < preintegrationlist.size(); k++) {
+        if (stationary_edges_.has(statedatalist[k], statedatalist[k + 1])) {
+            continue;
+        }
         IntegrationState state = Preintegration::stateFromData(statedatalist[k]);
         Vector3d dbg           = preintegrationlist[k]->deltaState().bg - state.bg;
         Vector3d dba           = preintegrationlist[k]->deltaState().ba - state.ba;
@@ -1866,6 +2043,32 @@ int Optimizer::getStateDataIndex(const deque<double> &timelist, double time) {
         return -1;
     }
     return static_cast<int>(index);
+}
+
+void Optimizer::constructInitializationPrior(const StateData &anchor, const Vector3d &gyro, const Vector3d &accel,
+                                             double gyro_std, const std::optional<Vector3d> &body_gravity,
+                                             double gravity_std) {
+    constructPrior(anchor, false);
+    const double absent = std::numeric_limits<double>::infinity();
+    pose_prior_std_[3] = pose_prior_std_[4] = absent;
+    if (body_gravity && gravity_std > 0. && body_gravity->allFinite()) {
+        Eigen::Map<Quaterniond> prior(pose_prior_ + 3);
+        const double yaw = Rotation::quaternion2euler(prior).z();
+        const double roll = std::atan2(body_gravity->y(), body_gravity->z());
+        const double pitch = std::atan2(-body_gravity->x(), std::hypot(body_gravity->y(), body_gravity->z()));
+        prior = Rotation::euler2quaternion({roll, pitch, yaw});
+        pose_prior_std_[3] = pose_prior_std_[4] = gravity_std;
+    }
+    LOGI << "INIT_HANDOFF_PRIOR gyro_std_rad_s=" << gyro_std
+         << " gravity_std_deg=" << (body_gravity ? gravity_std * R2D : 0.);
+    for (int i = 0; i < 3; ++i) {
+        mix_prior_std_[i] = absent;
+        mix_prior_[i+3] = gyro[i];
+        if (gyro_std > 0.) {
+            mix_prior_std_[i+3] = gyro_std;
+        }
+        mix_prior_[i+6] = accel[i];
+    }
 }
 
 void Optimizer::constructPrior(const StateData &statedata, bool is_zero_velocity) {

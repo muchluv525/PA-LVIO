@@ -20,6 +20,8 @@
 
 #include "visual/visual_drawer.h"
 
+#include <algorithm>
+
 namespace visual {
 
 void VisualDrawer::drawTrackingImage(const Mat &raw, Mat &drawed) {
@@ -44,7 +46,8 @@ void VisualDrawer::drawTrackingImage(const Mat &raw, Mat &drawed) {
     }
 
     // 跟踪上的地图点
-    for (size_t k = 0; k < pts2d_matched_.size(); k++) {
+    const size_t map_matches = std::min({pts2d_matched_.size(), pts2d_map_.size(), mappoint_type_.size()});
+    for (size_t k = 0; k < map_matches; k++) {
         if (mappoint_type_[k] == MAPPOINT_TRIANGULATED) {
             cv::line(drawed, pts2d_map_[k], pts2d_matched_[k], cv::Scalar(0, 0, 255), line_width, cv::LINE_AA);
             cv::rectangle(drawed, cv::Rect(pts2d_matched_[k] - rectangle_center, rectangle_size),
@@ -57,7 +60,8 @@ void VisualDrawer::drawTrackingImage(const Mat &raw, Mat &drawed) {
     }
 
     // 跟踪上的参考帧点
-    for (size_t k = 0; k < pts2d_cur_.size(); k++) {
+    const size_t frame_matches = std::min(pts2d_cur_.size(), pts2d_ref_.size());
+    for (size_t k = 0; k < frame_matches; k++) {
         cv::line(drawed, pts2d_ref_[k], pts2d_cur_[k], cv::Scalar(0, 0, 255), line_width, cv::LINE_AA);
         cv::rectangle(drawed, cv::Rect(pts2d_cur_[k] - rectangle_center, rectangle_size), cv::Scalar(255, 0, 0),
                       line_width);

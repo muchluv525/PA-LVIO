@@ -58,6 +58,8 @@ public:
 
     TrackState track(VisualFrame::Ptr frame, PointCloud &pointcloud);
 
+    void startFromInitializedFrame(const VisualFrame::Ptr &frame);
+
     bool isNewKeyFrame() const {
         return is_new_keyframe_;
     }
@@ -182,6 +184,7 @@ private:
     int track_min_pixel_distance_;
     double reprojection_error_std_;
     bool is_use_visualization_;
+    bool show_tracking_{false};
     int track_aiding_source_;
 
     double tracking_timecost_{0};

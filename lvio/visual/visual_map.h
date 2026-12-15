@@ -55,6 +55,11 @@ public:
 
     void insertKeyFrame(const VisualFrame::Ptr &frame);
 
+    void swapInitialization(VisualMap &staged) {
+        keyframes_.swap(staged.keyframes_);
+        landmarks_.swap(staged.landmarks_);
+        latest_keyframe_.swap(staged.latest_keyframe_);
+    }
     const KeyFrames &keyframes() {
         return keyframes_;
     }

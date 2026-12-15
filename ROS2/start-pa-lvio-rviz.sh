@@ -2,15 +2,9 @@
 set -eo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-if (( $# > 1 )); then
-    printf '%s\n' 'Usage: start-pa-lvio-rviz.sh [CONFIG_YAML]' >&2
+if (( $# )); then
+    printf '%s\n' 'Usage: start-pa-lvio-rviz.sh (pass CONFIG_YAML to start-pa-lvio.sh)' >&2
     exit 2
-fi
-config=$(realpath "${1:-$root/config/lvio_fastlivo2.yaml}")
-binary="$root/build/ros2/pa_lvio_ros2_live"
-if [[ ! -r $config || ! -x $binary ]]; then
-    printf '%s\n' 'Missing PA-LVIO executable or configuration.' >&2
-    exit 1
 fi
 source /opt/ros/humble/setup.bash
 source "$HOME/livox_ros_ws/install/local_setup.bash"
@@ -33,19 +27,4 @@ if [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} ]]; then
     exit 1
 fi
 
-cd -- "$root"
-children=()
-cleanup() {
-    local pid
-    for pid in "${children[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
-    for pid in "${children[@]}"; do wait "$pid" 2>/dev/null || true; done
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-setsid "$binary" "$config" &
-children+=("$!")
-setsid rviz2 -d "$root/config/pa_lvio_ros2.rviz" &
-children+=("$!")
-wait -n "${children[@]}"
+exec rviz2 -d "$root/config/pa_lvio_ros2.rviz"

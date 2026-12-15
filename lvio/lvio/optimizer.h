@@ -26,6 +26,9 @@
 #include "visual/visual_map.h"
 
 #include "factors/marginalization_info.h"
+#include "stationary/diagnostics.h"
+#include "stationary/recovery.h"
+#include "stationary/condensed_edges.h"
 #include "preintegration/preintegration.h"
 
 #include <ceres/ceres.h>
@@ -33,6 +36,7 @@
 
 #include <deque>
 #include <memory>
+#include <optional>
 
 using std::deque;
 using std::string;
@@ -63,8 +67,31 @@ public:
     const vector<double> &reprojectionError();
 
     void constructPrior(const StateData &statedata, bool is_zero_velocity);
+    void constructInitializationPrior(const StateData &anchor, const Vector3d &gyro, const Vector3d &accel,
+                                      double gyro_std, const std::optional<Vector3d> &body_gravity,
+                                      double gravity_std);
+    size_t startupVisualFactors() const { return startup_visual_factors_; }
+    size_t startupLandmarks() const { return visual_mappoints_.size(); }
 
     static int getStateDataIndex(const deque<double> &timelist, double time);
+    void enableStationaryInformation(const std::string &output_path, const Vector3d &axis_body);
+    void markStationaryState(std::uint64_t id, std::uint64_t episode, const Vector3d &position);
+    void enableStationaryAnchor(double sigma) { stationary_anchor_std_ = sigma; }
+    void enableStationaryAttitude(double attitude_std, double gyro_std) {
+        stationary_attitude_std_ = attitude_std;
+        stationary_gyro_std_ = gyro_std;
+    }
+    void markStationaryAttitude(const StateData &state, std::uint64_t episode, const Vector3d &mean_gyro);
+    void forgetStationaryState(std::uint64_t id) { stationary_states_.forget(id); }
+    bool stationaryEdgeCondensed(const StateData &left, const StateData &right) const {
+        return stationary_edges_.has(left, right);
+    }
+    bool eraseIntermediateState(std::deque<StateData> &states, std::size_t index) {
+        return stationary::eraseStatePreservingPrior(states, index, last_marginalization_parameter_blocks_);
+    }
+    void enableStationaryPosition(double noise) { stationary_position_noise_ = noise; }
+    bool prepareStationaryRetirement(const std::deque<StateData> &states, const std::deque<PreBasePtr> &edges,
+                                     std::size_t index, bool auxiliary);
 
 private:
     void updateParametersFromOptimizer(const deque<double> &timelist, const deque<StateData> &statedatalist);
@@ -73,6 +100,7 @@ private:
 
     void addStateParameters(ceres::Problem &problem, deque<StateData> &statedatalist);
     void addVisualParameters(ceres::Problem &problem);
+    bool retainLandmarkForTracking(const visual::VisualMapPoint::Ptr &mappoint, const visual::VisualFrame::Ptr &frame);
     void addLidarParameters(ceres::Problem &problem);
     void doReintegration(std::deque<PreBasePtr> &preintegrationlist, std::deque<StateData> &statedatalist);
     void depthOnlyOptimization(const deque<double> &timelist, deque<StateData> &statedatalist);
@@ -92,6 +120,22 @@ private:
     void visualMappointDepthStd(visual::VisualMapPoint::Ptr mappoint, double &depth, double &depth_std);
 
     void lidarFrameToMapOptimization(lidar::LidarFrame::Ptr frame);
+    std::unique_ptr<stationary::LidarInformation> stationary_information_;
+    Vector3d stationary_axis_body_ = Vector3d::UnitX();
+    stationary::Recovery stationary_states_;
+    stationary::CondensedEdges stationary_edges_;
+    double stationary_position_noise_{0.0};
+    double stationary_anchor_std_{0.0};
+    std::uint64_t stationary_anchor_episode_{0};
+    std::uint64_t stationary_anchor_state_{0};
+    Vector3d stationary_anchor_position_ = Vector3d::Zero();
+    double stationary_attitude_std_{0.};
+    double stationary_gyro_std_{0.};
+    std::uint64_t stationary_attitude_episode_{0};
+    std::uint64_t stationary_attitude_state_{0};
+    Quaterniond stationary_attitude_reference_ = Quaterniond::Identity();
+    Vector3d stationary_gyro_mean_ = Vector3d::Zero();
+    double stationaryPositionSigma(double first, double last) const;
 
 public:
     void updateCameraExtrinsic(Pose &pose_b_c, double &td_b_c) const;
@@ -178,6 +222,7 @@ private:
     Pose pose_b_c_, pose_b_l_;
 
     // 先验
+    size_t startup_visual_factors_{0};
     bool is_use_prior_{false};
     double mix_prior_[9];
     double mix_prior_std_[9];
