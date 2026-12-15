@@ -57,6 +57,9 @@ public:
              const string &outputpath);
 
     TrackState track(VisualFrame::Ptr frame, PointCloud &pointcloud);
+    bool auditsObservationHistory() const { return audit_history_; }
+    void setDepthProjectionAudit(VisualMapPoint::DepthAssociationAudit context,
+                                 std::vector<VisualMapPoint::DepthPointAudit> points);
 
     void startFromInitializedFrame(const VisualFrame::Ptr &frame);
 
@@ -105,7 +108,9 @@ private:
     bool depthAssociationProjection(PointCloud &pointcloud);
     int depthAssociationReference();
     int depthAssociationMapPoint();
-    MapPointType depthAssociationPlaneFitting(PointType &point);
+    MapPointType depthAssociationPlaneFitting(PointType &point, VisualMapPoint::DepthAssociationAudit *audit = nullptr);
+    VisualMapPoint::DepthAssociationAudit depth_projection_audit_;
+    std::vector<VisualMapPoint::DepthPointAudit> depth_source_audit_, depth_sphere_audit_;
 
 public:
     static constexpr double ASSOCIATE_DEPTH_STD = 0.1;

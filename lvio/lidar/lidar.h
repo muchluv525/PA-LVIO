@@ -23,11 +23,13 @@
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
+#include <cstdint>
 
 // Custom point type for undistortion
 struct PointXYZIT {
     PCL_ADD_POINT4D;                // quad-word XYZ
     float intensity;                // point intensity
+    std::uint32_t audit_input_index{UINT32_MAX}; // Unfiltered packet index, diagnostic only.
     double time;                    // point time
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW // ensure proper alignment
 } EIGEN_ALIGN16;

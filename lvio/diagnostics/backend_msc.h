@@ -14,6 +14,7 @@ namespace backend_diag {
 struct MscEdit {
     bool include_depth{true};
     std::vector<std::size_t> omitted_observations;
+    double depth_sigma_scale{1.};
 };
 
 struct MscTrace {

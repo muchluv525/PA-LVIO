@@ -54,6 +54,10 @@ target_link_libraries(${PROJECT_NAME} common)
 
 ## Libraries
 
+find_package(OpenCV REQUIRED)
+add_executable(pa_lvio_frame_pair_audit diagnostics/frame_pair_cuda.cc)
+target_link_libraries(pa_lvio_frame_pair_audit visual yaml-cpp ${OpenCV_LIBS})
+
 # Eigen3
 find_package(Eigen3 REQUIRED)
 include_directories(${EIGEN3_INCLUDE_DIR})

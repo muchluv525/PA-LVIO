@@ -707,9 +707,11 @@ void Optimizer::updateParametersFromOptimizer(const deque<double> &timelist, con
                 audit.updated = timelist.back();
                 if (is_use_lidar_depth_ && mappoint->mapPointType() == visual::MAPPOINT_DEPTH_ASSOCIATED) {
                     audit.last_update = "depth_only_solve";
+                    audit.events.push_back({timelist.back(), depth, audit.last_update});
                     ++audit.solver_updates;
                 } else {
                     audit.last_update = "triangulation";
+                    audit.events.push_back({timelist.back(), depth, audit.last_update});
                     ++audit.triangulations;
                 }
             }
@@ -1373,9 +1375,12 @@ void Optimizer::addVisualParameters(ceres::Problem &problem) {
                     audit.gate_time = visual_map_->latestKeyFrame()->stamp();
                     audit.gate_z = delta / delta_std;
                     audit.gate_accepted = !(delta > 3.0 * delta_std);
+                    audit.events.push_back({audit.gate_time, mappoint->depth(),
+                        audit.gate_accepted ? "keep_lidar_after_3sigma" : "reject_lidar_at_3sigma"});
                     if (!audit.gate_accepted) {
                         audit.updated = audit.gate_time;
                         audit.last_update = "triangulation_after_depth_gate";
+                        audit.events.push_back({audit.gate_time, depth, audit.last_update});
                         ++audit.triangulations;
                     }
                 }
@@ -1511,6 +1516,37 @@ void Optimizer::addDepthMappointMscFactors(ceres::Problem &problem, bool isuseke
             observation_audit["gate_time"] = depth.gate_time;
             observation_audit["gate_z"] = depth.gate_z;
             observation_audit["passes_3sigma"] = depth.gate_accepted;
+            auto xyz = [](const Eigen::Vector3d &v) { return std::vector<double>{v.x(), v.y(), v.z()}; };
+            for (const auto &e : depth.events) {
+                YAML::Node item;
+                item["time"] = e.time;
+                item["depth"] = e.depth;
+                item["kind"] = e.kind;
+                observation_audit["depth_events"].push_back(item);
+            }
+            const auto &association = depth.last_association;
+            if (!association.neighbors.empty()) {
+                auto audit = observation_audit["last_lidar_association"];
+                audit["projection_frame"] = association.projection_frame;
+                audit["association_frame"] = association.association_frame;
+                audit["projection_time"] = association.projection_time;
+                audit["association_time"] = association.association_time;
+                audit["camera_position"] = xyz(association.camera_position);
+                const auto &q = association.camera_rotation;
+                audit["camera_quaternion_xyzw"] = std::vector<double>{q.x(), q.y(), q.z(), q.w()};
+                for (const auto &p : association.neighbors) {
+                    YAML::Node item;
+                    if (p.packet_index != UINT32_MAX) item["original_packet_point_index"] = p.packet_index;
+                    item["point_time"] = p.point_time;
+                    item["lidar_xyz"] = xyz(p.lidar);
+                    item["camera_xyz"] = xyz(p.camera);
+                    const auto projected = camera_->cam2pixel(p.camera);
+                    item["projected_rectified_px"] = std::vector<double>{projected.x, projected.y};
+                    item["ray_distance_squared"] = p.distance_squared;
+                    item["angular_bin_candidate_count"] = p.competing_points;
+                    audit["plane_neighbors"].push_back(item);
+                }
+            }
             auditFeature(ref_feature, ref_frame, ref_frame_index, true);
         }
 

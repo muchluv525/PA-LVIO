@@ -88,3 +88,21 @@ factor_suite.py 是箱涵 858–861 的复现工具。prepare 检查旧快照的
     python tools/runtime-diagnostics/factor_suite.py interaction RUN_ON_DIRECTORY OUTPUT_DIRECTORY
 
 需要采集更多现场来源信息时，在已有 enabled: true、backend_review: true 和 focus_sensor_windows 基础上启用 observation_history: true。跟踪模块保留已入图观测对应的逐帧光流状态、前后向像素误差，以及路标创建和深度来源摘要。焦点轮的快照在 MSC 因子记录中写入 observations_audit。只有原始匹配途径存在观测的光流记录时才填写状态和误差。参考点用帧 ID 和路标 ID 的组合作为特征键。缺失保留为 NaN 或 -1。例如初始化前生成的历史和录制前未采集的光流不能填造。f2m_covariance_detail.csv 保存各局部配准的六维完整协方差与相关系数矩阵，两个配准的跨扫描联合协方差需要额外建立估计。
+
+## 859 相机几何、深度来源和独立地图复算
+
+在原箱涵 ROS 2 SQLite 包、同一份 859 快照、原回放轨迹和上一轮图像复核 CSV 上做只读分析。Python 需要 NumPy、SciPy、OpenCV 和 PyYAML，绘图另需 Matplotlib。
+
+    python frame_geometry_audit.py RUN_ON_DIR PREVIOUS_FACTOR_AUDIT_DIR BAG.db3 OUT
+    python lidar_map_audit.py RUN_ON_DIR PREVIOUS_FACTOR_AUDIT_DIR BAG.db3 OUT
+    pa_lvio_frame_pair_audit /out/cuda-plan.yaml /out/cuda
+    pa_lvio_backend_ablation --suite /out/ablation-plan.yaml /out/ablation
+    pa_lvio_backend_ablation --suite /out/replacement-plan.yaml /out/replacement
+    python summarize_geometry.py OUT RUN_ON_DIR/runtime-diagnostics
+    python plot_geometry.py OUT
+
+容器内将 OUT 挂载到 /out，将原快照目录挂载到 /snapshots。诊断构建的两个可执行文件位于 /opt/pa-lvio/build/lvio。CUDA 复核需要 GPU。离线计划的 shadow 项支持 depth_sigma_scale，范围为有限正数。replace_f2m 项用原有的 lidar_f2m_pose 因子序号关联 xyz 和 xyzw 位姿。可选 std 为平移 xyz（m）与旋转 xyz（rad）的六元素对角标准差，省略时沿用原快照噪声。替换只发生于独立重建的图。
+
+相机帧时间使用 ROS 2 Header 整数纳秒。CUDA 重跑匹配生产的 CLAHE 和逐帧光流参数，历史中间帧初值由发布轨迹经过 FLU 到 FRD 的坐标变换后插值得到。历史 CUDA、逐帧 CUDA 重算和跨关键帧 CPU 复核的记录带有独立来源字段。历史地图原始树和邻点对应缺失，独立验证使用原袋重建地图按原始扫描筛选并显式排除两条查询扫描。局部协方差以世界坐标平移与局部旋转切空间为基底，数组按行展开。共同地图扰动估计只适用于本次采样。
+
+运行时需要启用 runtime_diagnostics.enabled、backend_review 和 observation_history，并设置 focus_sensor_windows。焦点快照中的 observations_audit 含深度事件时间、Z 向深度（m）、来源、最新一次成功关联的投影帧与关联帧及 5 个角度近邻。对 ROS 2 离线 Livox，original_packet_point_index 是原 CustomMsg 中从 0 开始的序号，可通过点时标、索引和原坐标定位原包。生产关联失败的中间量留待后续采集。f2m_covariance_detail.csv 另存实际局部求解的平面与先验 6×6 Hessian。

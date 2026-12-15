@@ -123,7 +123,7 @@ Review::Review(const std::filesystem::path &output, bool history)
          "raw_rotation,white_translation,white_rotation,white_rms,white_max,white_norm,loss,cull_eligible,"
          "raw_translation_norm,raw_rotation_norm,white_translation_norm,white_rotation_norm,body_pose,extrinsic_pose");
     open(f2m_covariance_, output, "f2m_covariance_detail.csv",
-         "scan_id,scan_time_s,map_generation,covariance_valid,covariance_row_major,correlation_row_major");
+         "scan_id,scan_time_s,map_generation,covariance_valid,covariance_row_major,correlation_row_major,plane_hessian_row_major,prior_hessian_row_major");
     open(marginalization_, output, "marginalization_detail.csv",
          "record,subtype,input_index,block_id,block_address,block_kind,state_id,state_time_s,ambient_size,eliminated,"
          "count,retained_states,eliminated_states,input_factor_count,prior_blocks,valid,elapsed_ms,reference,current,"
@@ -452,7 +452,9 @@ void Review::localF2m(ceres::Problem &problem, const double *pose, const Eigen::
             const auto sd = covariance.diagonal().cwiseSqrt().cwiseInverse().eval();
             matrix(f2m_covariance_, sd.asDiagonal() * covariance * sd.asDiagonal());
         }
-        f2m_covariance_ << '\n';
+        f2m_covariance_ << ',';
+        matrix(f2m_covariance_, planes) << ',';
+        matrix(f2m_covariance_, full - planes) << '\n';
         prefix(f2m_, "local") << "solve," << scan << ',' << scan_time << ',' << map << ',' << map_points << ',';
         list(f2m_, map_frames) << ',' << features << ',' << valid << ',' << removed << ',' << valid - removed << ','
             << ceres::TerminationTypeToString(first.termination_type) << ',' << first.num_successful_steps << ','

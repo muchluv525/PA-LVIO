@@ -23,6 +23,7 @@ struct Experiment {
     std::string name;
     std::set<std::size_t> remove, after_first;
     std::map<std::size_t, MscEdit> shadow;
+    std::map<std::size_t, YAML::Node> replacement_f2m;
 };
 
 struct Graph {
@@ -62,6 +63,8 @@ struct Graph {
             for (const auto &index : f["blocks"]) blocks.push_back(values.at(index.as<std::size_t>()).data());
             auto cost = Codec::decode(f["cost"]);
             if (experiment) {
+                const auto replacement = experiment->replacement_f2m.find(ordinal);
+                if (replacement != experiment->replacement_f2m.end()) cost = Codec::decode(replacement->second);
                 const auto shadow = experiment->shadow.find(ordinal);
                 if (shadow != experiment->shadow.end()) {
                     if (type != "hybrid_msc") throw std::runtime_error("shadow edit requires original MSC");
@@ -391,6 +394,9 @@ Experiment readExperiment(const YAML::Node &row, const YAML::Node &snapshot) {
             throw std::runtime_error("invalid shadow factor ordinal");
         MscEdit m;
         m.include_depth = edit["include_depth"].as<bool>(true);
+        m.depth_sigma_scale = edit["depth_sigma_scale"].as<double>(1.);
+        if (!(std::isfinite(m.depth_sigma_scale) && m.depth_sigma_scale > 0.))
+            throw std::runtime_error("invalid offline depth sigma scale");
         const auto cost = snapshot["factors"][id - 1]["cost"];
         if (cost["type"].as<std::string>() != "hybrid_msc") throw std::runtime_error("shadow factor is not MSC");
         const auto observations = cost["frames"].as<std::size_t>() - 1;
@@ -404,11 +410,40 @@ Experiment readExperiment(const YAML::Node &row, const YAML::Node &snapshot) {
         m.omitted_observations.assign(omitted.begin(), omitted.end());
         if (!result.shadow.emplace(id, std::move(m)).second) throw std::runtime_error("repeated shadow ordinal");
     }
+    for (const auto &row : row["replace_f2m"]) {
+        const auto id = row["id"].as<std::size_t>();
+        if (!id || id > snapshot["factors"].size() || result.remove.count(id))
+            throw std::runtime_error("invalid offline F2M replacement ordinal");
+        const auto original = snapshot["factors"][id - 1]["cost"];
+        if (original["type"].as<std::string>() != "lidar_f2m_pose")
+            throw std::runtime_error("replacement requires an original F2M pose factor");
+        auto cost = YAML::Clone(original);
+        const auto position = row["position"].as<std::vector<double>>();
+        const auto rotation = row["rotation"].as<std::vector<double>>();
+        if (position.size() != 3 || rotation.size() != 4)
+            throw std::runtime_error("invalid replacement pose");
+        cost["position"] = position;
+        cost["rotation"] = rotation;
+        if (row["std"]) {
+            const auto sigmas = row["std"].as<std::vector<double>>();
+            if (sigmas.size() != 6) throw std::runtime_error("invalid replacement sigma dimensions");
+            std::vector<double> information(36, 0.);
+            for (std::size_t k = 0; k < 6; ++k) {
+                if (!(std::isfinite(sigmas[k]) && sigmas[k] > 0.))
+                    throw std::runtime_error("invalid replacement sigma");
+                information[7 * k] = 1. / sigmas[k];
+            }
+            cost["sqrt_info"] = information;
+        }
+        if (!result.replacement_f2m.emplace(id, std::move(cost)).second)
+            throw std::runtime_error("duplicate offline F2M replacement ordinal");
+    }
     return result;
 }
 
 void factorValues(Graph &graph, const YAML::Node &snapshot, std::ostream &factor, std::ostream &trace,
-                  const std::string &case_name, const char *stage, bool capture_trace) {
+                  const Experiment &experiment, const char *stage, bool capture_trace) {
+    const auto &case_name = experiment.name;
     const auto frame = snapshot["frame"].as<std::uint64_t>();
     const auto id = snapshot["id"].as<std::uint64_t>();
     const auto time = snapshot["time"].as<double>();
@@ -423,7 +458,22 @@ void factorValues(Graph &graph, const YAML::Node &snapshot, std::ostream &factor
             throw std::runtime_error("factor diagnostic evaluation failed");
         factor << frame << ',' << id << ',' << time << ',' << case_name << ',' << stage << ',' << f.ordinal << ','
             << f.type << ',' << cost->num_residuals() << ',' << raw << ',' << robust << ',';
-        list(factor, r) << '\n';
+        list(factor, r) << ',';
+        if (f.type == "hybrid_msc" || f.type == "hybrid_msc_edited" || f.type == "visual_msc_shadow") {
+            std::vector<double *> keys;
+            graph.problem->GetParameterBlocksForResidualBlock(f.id, &keys);
+            const auto cost = snapshot["factors"][f.ordinal - 1]["cost"];
+            const auto edited = experiment.shadow.find(f.ordinal);
+            const auto flags = edited == experiment.shadow.end() ? MscEdit{} : edited->second;
+            const auto parts = traceMsc(cost, keys, flags);
+            if (parts.valid) factor << parts.before.head(parts.before.size() - (flags.include_depth ? 1 : 0)).norm()
+                                    << ',';
+            else factor << ',';
+            if (flags.include_depth && parts.valid) factor << parts.before.tail(1)[0];
+        } else {
+            factor << ',';
+        }
+        factor << '\n';
         if (!capture_trace || f.type != "hybrid_msc") continue;
         std::vector<double *> keys;
         graph.problem->GetParameterBlocksForResidualBlock(f.id, &keys);
@@ -474,7 +524,7 @@ void runFactorSuite(const YAML::Node &plan, const std::string &output) {
                "latest_state_id,active_factors,active_dimensions,robust_graph_cost,termination,successful_steps,failed_steps,"
                "initial_cost,final_cost,cull_removed,rank,dof,h_condition,delta_px_m,delta_py_m,delta_pz_m,"
                "delta_position_m,delta_attitude_deg,delta_velocity_m_s,delta_bg_rad_s,delta_ba_m_s2,solver_ms,status\n";
-    factor << "frame_id,optimization_id,sensor_time_s,case,stage,factor_id,subtype,dimension,raw_cost,robust_cost,white_residual\n";
+    factor << "frame_id,optimization_id,sensor_time_s,case,stage,factor_id,subtype,dimension,raw_cost,robust_cost,white_residual,pre_image_white_norm,pre_depth_white\n";
     trace << "frame_id,optimization_id,sensor_time_s,case,stage,factor_id,unprojected_dimension,projected_dimension,"
              "visual_only_valid,inverse_depth_jacobian_norm,visual_only_inverse_depth_jacobian_norm,nullspace_error,"
              "original_projection_error,white_before,inverse_depth_jacobian,q2_row_major,white_joint,"
@@ -532,7 +582,7 @@ void runFactorSuite(const YAML::Node &plan, const std::string &output) {
                 stateDeltas(graph, s, states, experiment.name, stage);
                 if (!evaluated) return;
                 groupStats(graph, groups, frame, id, time, experiment.name, stage);
-                factorValues(graph, s, factor, trace, experiment.name, stage, row["trace"].as<bool>(false));
+                factorValues(graph, s, factor, trace, experiment, stage, row["trace"].as<bool>(false));
             };
             solve(graph, s, record, experiment.after_first);
             prefix(timing, experiment.name) << ',' << load_ms << ',' << build_ms << ',' << solver_ms << ','

@@ -46,12 +46,32 @@ class VisualMapPoint {
 public:
     typedef std::shared_ptr<VisualMapPoint> Ptr;
 
+    struct DepthPointAudit {
+        std::uint32_t packet_index{UINT32_MAX};
+        double point_time{};
+        Eigen::Vector3d lidar{Eigen::Vector3d::Zero()}, camera{Eigen::Vector3d::Zero()};
+        double distance_squared{};
+        unsigned competing_points{};
+    };
+    struct DepthAssociationAudit {
+        std::uint64_t projection_frame{}, association_frame{};
+        double projection_time{}, association_time{};
+        Eigen::Vector3d camera_position{Eigen::Vector3d::Zero()};
+        Eigen::Quaterniond camera_rotation{Eigen::Quaterniond::Identity()};
+        std::vector<DepthPointAudit> neighbors;
+    };
+    struct DepthEvent {
+        double time{}, depth{};
+        const char *kind{};
+    };
     struct DepthAudit {
         const char *initial_source{"unknown"}, *last_update{"unknown"};
         double created{NAN}, updated{NAN};
         unsigned lidar_associations{}, triangulations{}, solver_updates{};
         double geometry{NAN}, geometry_sigma{NAN}, gate_time{NAN}, gate_z{NAN};
         int gate_accepted{-1};
+        std::vector<DepthEvent> events;
+        DepthAssociationAudit last_association;
     };
     const DepthAudit &depthAudit() const { return depth_audit_; }
     DepthAudit &depthAudit() { return depth_audit_; }

@@ -88,6 +88,9 @@ void replay(LVIO &lvio, const YAML::Node &config, const std::string &bag_path, C
     const double max_range = lidar["farthest_distance"].as<double>();
     const int scan_line = lidar["scan_line"].as<int>();
     const int point_filter_stride = pa_lvio_ros2::lidarPointFilterStride(lidar);
+    const auto diagnostics = config["runtime_diagnostics"];
+    const bool depth_audit = use_depth && diagnostics && diagnostics["enabled"].as<bool>(false) &&
+        diagnostics["backend_review"].as<bool>(false) && diagnostics["observation_history"].as<bool>(false);
 
     rosbag2_storage::StorageOptions storage;
     storage.uri = bag_path;
@@ -169,7 +172,7 @@ void replay(LVIO &lvio, const YAML::Node &config, const std::string &bag_path, C
             PointCloudCustomPtr filtered(new PointCloudCustom);
             double start, end;
             convertLivoxPacket(message.points, sensorTime(message.header.stamp), scan_line, point_filter_stride,
-                               min_range * min_range, max_range * max_range, *raw, *filtered, start, end);
+                               min_range * min_range, max_range * max_range, *raw, *filtered, start, end, depth_audit);
             if (!filtered->empty()) {
                 if (use_lidar) {
                     lvio.addNewLidarFrame(LidarFrame::createFrame(filtered->front().time, filtered->back().time,

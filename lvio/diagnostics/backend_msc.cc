@@ -34,7 +34,11 @@ public:
                 observations_.push_back({2 * (i + 1), Codec::decode(children[i])});
             }
         }
-        if (edit.include_depth) depth_ = Codec::decode(children[children.size() - 1]);
+        if (edit.include_depth) {
+            auto prior = YAML::Clone(children[children.size() - 1]);
+            prior["sigma"] = prior["sigma"].as<double>() * edit.depth_sigma_scale;
+            depth_ = Codec::decode(prior);
+        }
         if (observations_.empty()) throw std::runtime_error("shadow MSC requires an image observation");
         set_num_residuals(2 * observations_.size() + (depth_ ? 1 : 0) - 1);
     }

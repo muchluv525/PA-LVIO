@@ -1074,6 +1074,8 @@ bool LVIO::pointcloudStackForVisualTracking(const VisualFrame::Ptr frame, PointC
     Pose last_keyframe_pose;
     MISC::getPoseFromInsWindow(ins_window_, pose_b_c_, curr_stamp, last_keyframe_pose);
 
+    const bool audit_depth = tracking_->auditsObservationHistory();
+    std::vector<visual::VisualMapPoint::DepthPointAudit> sources(audit_depth ? num_projected : 0);
     // 有效点云数据投影
     tbb::parallel_for(size_t(0), num_projected, [&](const size_t &k) {
         auto &raw = lidar_point_buffer_[k];
@@ -1088,8 +1090,22 @@ bool LVIO::pointcloudStackForVisualTracking(const VisualFrame::Ptr frame, PointC
             point.getVector3fMap() = raw.getVector3fMap();
             pointcloud[k] =
                 lidar::PointCloudCommon::relativeProjectionToCamera(pose_c_l_, last_keyframe_pose, pose, point);
+            if (audit_depth) {
+                sources[k].packet_index = raw.audit_input_index;
+                sources[k].point_time = raw.time;
+                sources[k].lidar = raw.getVector3fMap().cast<double>();
+                sources[k].camera = pointcloud[k].getVector3fMap().cast<double>();
+            }
         }
     });
+    if (audit_depth) {
+        visual::VisualMapPoint::DepthAssociationAudit context;
+        context.projection_frame = frame->id();
+        context.projection_time = curr_stamp;
+        context.camera_position = last_keyframe_pose.t;
+        context.camera_rotation = Quaterniond(last_keyframe_pose.R);
+        tracking_->setDepthProjectionAudit(std::move(context), std::move(sources));
+    }
 
     LOGI << "Projection to " << Logging::doubleData(curr_stamp) << " cost " << timecost.costInMillisecond()
          << " ms with size " << pointcloud.size();

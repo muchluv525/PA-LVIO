@@ -329,6 +329,12 @@ void Tracking::showTracking() {
     }
 }
 
+void Tracking::setDepthProjectionAudit(VisualMapPoint::DepthAssociationAudit context,
+                                       std::vector<VisualMapPoint::DepthPointAudit> points) {
+    depth_projection_audit_ = std::move(context);
+    depth_source_audit_ = std::move(points);
+}
+
 bool Tracking::depthAssociationProjection(PointCloud &pointcloud) {
 
     TimeCost timecost;
@@ -369,6 +375,14 @@ bool Tracking::depthAssociationProjection(PointCloud &pointcloud) {
 
     vector<float> range_image(ASSOCIATE_IMAGE_SIZE * ASSOCIATE_IMAGE_SIZE, FLT_MAX);
     vector<PointType> points_valid(ASSOCIATE_IMAGE_SIZE * ASSOCIATE_IMAGE_SIZE);
+    const bool trace = audit_history_ && depth_source_audit_.size() == point_size;
+    std::vector<std::size_t> origin_indices;
+    std::vector<unsigned> bin_counts;
+    depth_sphere_audit_.clear();
+    if (trace) {
+        origin_indices.resize(points_valid.size());
+        bin_counts.resize(points_valid.size());
+    }
     for (size_t k = 0; k < point_size; k++) {
         if (is_point_valid[k]) {
             const int &row        = point_index[k].first;
@@ -376,7 +390,9 @@ bool Tracking::depthAssociationProjection(PointCloud &pointcloud) {
             const float &distance = point_distance[k];
 
             int index = col + row * ASSOCIATE_IMAGE_SIZE;
+            if (trace) ++bin_counts[index];
             if (distance < range_image[index]) {
+                if (trace) origin_indices[index] = k;
                 range_image[index]  = distance;
                 points_valid[index] = pointcloud[k];
             }
@@ -397,6 +413,11 @@ bool Tracking::depthAssociationProjection(PointCloud &pointcloud) {
                 p.getVector3fMap() = points_valid[index].getVector3fMap().normalized();
 
                 unit_sphere_pointcloud_->push_back(p);
+                if (trace) {
+                    auto audit = depth_source_audit_[origin_indices[index]];
+                    audit.competing_points = bin_counts[index];
+                    depth_sphere_audit_.push_back(audit);
+                }
             }
         }
     }
@@ -444,6 +465,7 @@ int Tracking::depthAssociationReference() {
 
     int num_succeed = 0;
     vector<MapPointType> mappoint_types;
+    std::vector<VisualMapPoint::DepthAssociationAudit> associations(audit_history_ ? unit_sphere_features.size() : 0);
     for (size_t k = 0; k < unit_sphere_features.size(); k++) {
         // 非当前参考帧, 跳过
         if (pts2d_ref_frame_[k] != frame_ref_) {
@@ -452,7 +474,7 @@ int Tracking::depthAssociationReference() {
         }
         auto &point = unit_sphere_features.points[k];
 
-        auto type = depthAssociationPlaneFitting(point);
+        auto type = depthAssociationPlaneFitting(point, audit_history_ ? &associations[k] : nullptr);
 
         mappoint_types.push_back(type);
         if (type != MAPPOINT_NONE) {
@@ -491,6 +513,8 @@ int Tracking::depthAssociationReference() {
             audit.initial_source = "lidar_association";
             audit.created = audit.updated = frame_cur_->stamp();
             audit.last_update = audit.initial_source;
+            audit.events.push_back({frame_cur_->stamp(), depth, "lidar_association"});
+            audit.last_association = std::move(associations[k]);
             ++audit.lidar_associations;
         }
 
@@ -579,10 +603,11 @@ int Tracking::depthAssociationMapPoint() {
 
     int num_succeed = 0;
     vector<MapPointType> mappoint_types;
+    std::vector<VisualMapPoint::DepthAssociationAudit> associations(audit_history_ ? unit_sphere_features.size() : 0);
     for (size_t k = 0; k < unit_sphere_features.size(); k++) {
         auto &point = unit_sphere_features[k];
 
-        auto type = depthAssociationPlaneFitting(point);
+        auto type = depthAssociationPlaneFitting(point, audit_history_ ? &associations[k] : nullptr);
         mappoint_types.push_back(type);
         if (type != MAPPOINT_NONE) {
             num_succeed++;
@@ -615,6 +640,8 @@ int Tracking::depthAssociationMapPoint() {
             auto &audit = mappoint->depthAudit();
             audit.updated = frame_cur_->stamp();
             audit.last_update = "lidar_reassociation";
+            audit.events.push_back({frame_cur_->stamp(), depth, "lidar_reassociation"});
+            audit.last_association = std::move(associations[k]);
             ++audit.lidar_associations;
         }
 
@@ -631,7 +658,7 @@ int Tracking::depthAssociationMapPoint() {
     return num_associated;
 }
 
-MapPointType Tracking::depthAssociationPlaneFitting(PointType &point) {
+MapPointType Tracking::depthAssociationPlaneFitting(PointType &point, VisualMapPoint::DepthAssociationAudit *audit) {
     vector<int> k_indices;
     vector<float> k_sqr_distances;
 
@@ -698,6 +725,16 @@ MapPointType Tracking::depthAssociationPlaneFitting(PointType &point) {
         // 深度信息
         point.intensity = point.z;
         type            = MAPPOINT_DEPTH_ASSOCIATED;
+        if (audit && depth_sphere_audit_.size() == unit_sphere_pointcloud_->size()) {
+            *audit = depth_projection_audit_;
+            audit->association_frame = frame_cur_->id();
+            audit->association_time = frame_cur_->stamp();
+            for (int k = 0; k < 5; ++k) {
+                auto origin = depth_sphere_audit_.at(k_indices[k]);
+                origin.distance_squared = k_sqr_distances[k];
+                audit->neighbors.push_back(origin);
+            }
+        }
     }
 
     return type;
@@ -1119,6 +1156,7 @@ bool Tracking::triangulation() {
             audit.initial_source = "triangulation";
             audit.created = audit.updated = frame_cur_->stamp();
             audit.last_update = audit.initial_source;
+            audit.events.push_back({frame_cur_->stamp(), depth, "triangulation"});
             ++audit.triangulations;
         }
 
